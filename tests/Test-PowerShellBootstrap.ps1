@@ -38,6 +38,10 @@ function Case([string]$Name, [scriptblock]$Body) {
         & $Body
         Write-Output "PASS $Name"
     }
+    catch {
+        foreach ($message in $state.Messages) { Write-Output "Bootstrap log: $message" }
+        throw
+    }
     finally { Remove-Item -LiteralPath $BaseDir -Recurse -Force }
 }
 
