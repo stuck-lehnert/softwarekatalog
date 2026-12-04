@@ -17,6 +17,7 @@ foreach ($statement in $ast.EndBlock.Statements) {
 
 $PowerShellMinimumVersion = [version]'7.4'
 $WingetRetryMinutes = 5
+$pinnedInstaller = Get-PowerShell7Installer -Architecture arm64
 
 function Check($Condition, [string]$Message) {
     if (-not $Condition) { throw $Message }
@@ -65,7 +66,7 @@ function Start-QueuePowerShell7Process {
     return $state.WorkerExitCode
 }
 
-function Get-AuthenticodeSignature {
+function Get-TestPowerShellInstallerSignature {
     param($LiteralPath)
 
     $certificate = [pscustomobject]@{}
@@ -76,20 +77,28 @@ function Get-AuthenticodeSignature {
     [pscustomobject]@{ Status = $state.SignatureStatus; SignerCertificate = $certificate }
 }
 
+# Keep the test double ahead of native command discovery on both engines.
+Set-Alias -Name Get-AuthenticodeSignature -Value Get-TestPowerShellInstallerSignature -Scope Script
+
+function Get-PowerShell7Installer {
+    param($Architecture)
+
+    Check ($Architecture -ceq 'arm64') 'Bootstrap must select the native architecture.'
+    [pscustomobject]@{
+        Name = $pinnedInstaller.Name
+        Version = $pinnedInstaller.Version
+        Uri = $pinnedInstaller.Uri
+        Sha256 = '8a9dd05d6888dbf68148aec855972bfceff678ab49c2a845430f87651066e2fa' # SHA-256 of mock MSI
+    }
+}
+
 function Save-PowerShell7Installer {
     param($Uri, $Path)
 
     $state.Downloads++
     Check ($Uri -ceq 'https://github.com/PowerShell/PowerShell/releases/download/v7.6.10/PowerShell-7.6.10-win-arm64.msi') 'Bootstrap must fetch the pinned native MSI.'
-    [IO.File]::WriteAllText($Path, 'mock MSI')
-}
-
-function Get-FileHash {
-    param($InputStream, $Algorithm)
-
-    Check ($InputStream.CanRead -and $Algorithm -eq 'SHA256') 'Bootstrap must hash the opened installer.'
-    $hash = if ($state.BadHash) { 'INVALID' } else { (Get-PowerShell7Installer -Architecture arm64).Sha256 }
-    [pscustomobject]@{ Hash = $hash }
+    $bytes = if ($state.BadHash) { 'tampered MSI' } else { 'mock MSI' }
+    [IO.File]::WriteAllText($Path, $bytes)
 }
 
 function Invoke-PowerShell7Msi {
@@ -126,6 +135,7 @@ Case 'Hash mismatch blocks MSI execution and persists a delayed retry' {
     $state.BadHash = $true
     Check (-not (Invoke-QueueWithMachinePowerShell7)) 'Bad hash must fall back without launching the WinGet worker.'
     Check ($state.Downloads -eq 1 -and $state.MsiRuns -eq 0) 'An unverified MSI must not be executed.'
+    Check (($state.Messages -join ' ') -match 'SHA-256 does not match') 'A hash mismatch must be logged.'
     Check ((Get-WingetRetryTime) -gt [DateTimeOffset]::UtcNow) 'Bootstrap failure must schedule a delayed retry.'
     Check (-not (Invoke-QueueWithMachinePowerShell7)) 'The worker must still fall back during the retry delay.'
     Check ($state.Downloads -eq 1 -and $state.WorkerRuns -eq 0) 'No download or WinGet worker is allowed before retry is due.'
@@ -135,6 +145,7 @@ Case 'Invalid Authenticode signature prevents installation even with a matching 
     $state.SignatureStatus = 'NotTrusted'
     Check (-not (Invoke-QueueWithMachinePowerShell7)) 'An invalid signature must fall back without launching the WinGet worker.'
     Check ($state.Downloads -eq 1 -and $state.MsiRuns -eq 0 -and $state.WorkerRuns -eq 0) 'No unsigned payload may be executed.'
+    Check (($state.Messages -join ' ') -match 'does not have a valid Microsoft Authenticode signature') 'A signature failure must be logged.'
 }
 
 Case 'Failed MSI records the native code and a due retry installs the missing runtime' {
