@@ -1,5 +1,7 @@
 param([string]$Root)
 
+. (Join-Path (Split-Path $PSScriptRoot -Parent) 'helpers/WinGetPackageFixture.ps1')
+
 # Simulate only the WinGet service boundary. The fixture still installs and
 # removes a real MSI, and production code reads its actual ARP registration.
 New-Module -Name Microsoft.WinGet.Client -ArgumentList $Root -ScriptBlock {
@@ -31,7 +33,7 @@ New-Module -Name Microsoft.WinGet.Client -ArgumentList $Root -ScriptBlock {
         if ($LASTEXITCODE -eq -1978335212) { return }
         if ($LASTEXITCODE -ne 0) { throw "Fixture inventory failed: $LASTEXITCODE" }
 
-        [pscustomobject]@{ Id = $script:config.PackageId; ProductCodes = @($script:config.ProductCode); IsUpdateAvailable = $false }
+        [Softwarekatalog.Tests.InstalledCatalogPackage]::new($script:config.PackageId, @($script:config.ProductCode))
     }
 
     function Find-WinGetPackage {

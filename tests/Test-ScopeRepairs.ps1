@@ -15,6 +15,7 @@ foreach ($statement in $ast.EndBlock.Statements) {
     }
 }
 . (Join-Path $PSScriptRoot 'helpers/PortableFileSystem.ps1')
+. (Join-Path $PSScriptRoot 'helpers/WinGetPackageFixture.ps1')
 . (Join-Path (Split-Path $PSScriptRoot -Parent) 'modules/WinGet.Trust.ps1')
 $realMsiEvidence = ${function:Get-MsiRegistrationEvidence}
 
@@ -89,11 +90,10 @@ function Get-MsiRegistrationEvidence {
 }
 function Test-WingetMachineInstallation { return $script:machineInstalled }
 function Test-ArtCraftManagedPackage { return $false }
-function Get-WingetInstalledProductCodes { param($Package) $Package.ProductCodes }
 function Get-WingetInstalledPackages {
     param($PackageId)
     if ($script:registrations.Count -and $PackageId) {
-        [pscustomobject]@{ Id = $PackageId; ProductCodes = @($script:registrations.ProductCode | Select-Object -Unique) }
+        [Softwarekatalog.Tests.InstalledCatalogPackage]::new($PackageId, @($script:registrations.ProductCode | Select-Object -Unique))
     }
 }
 function Complete-QueueItem {
@@ -271,13 +271,13 @@ try {
         $reg = New-Registration -Name 'Some app'
         $reg.WindowsInstaller = $false
         $script:catalog = @([pscustomobject]@{ PackageId = 'Vendor.App'; Alias = 'a'; DisplayName = 'Different' })
-        $package = [pscustomobject]@{ Id = 'Vendor.App'; ProductCodes = @($reg.ProductCode) }
+        $package = [Softwarekatalog.Tests.InstalledCatalogPackage]::new('Vendor.App', @($reg.ProductCode))
         $candidate = [pscustomobject]@{ Registration = $reg; MsiEvidence = $null }
         Assert ((Find-SystemProfileCatalogApp $candidate $script:catalog @($reg) @($package)).PackageId -eq 'Vendor.App')
         $duplicate = New-Registration
         $duplicate.Scope = 'machine'
         Assert (@(Find-SystemProfileCatalogApp $candidate $script:catalog @($reg, $duplicate) @($package)).Count -eq 0)
-        $package.Id = 'Vendor.App.Other'
+        $package = [Softwarekatalog.Tests.InstalledCatalogPackage]::new('Vendor.App.Other', @($reg.ProductCode))
         Assert (@(Find-SystemProfileCatalogApp $candidate $script:catalog @($reg) @($package)).Count -eq 0) 'Reject ID prefixes'
     }
     Test 'Migration downloads, journals, uninstalls exact user product, installs and verifies' {
@@ -468,13 +468,36 @@ try {
         function Get-RequiredAliases { 'grid' }
         Assert ((Get-RequiredAliasSet).Contains('GRID'))
     }
+    Test 'Snapshot resolves installed metadata on the returned objects and excludes SYSTEM-user copies' {
+        $idsByScope = [ordered]@{
+            'Mozilla.Firefox.de' = 'machine'
+            '7zip.7zip' = 'machine'
+            'User.Only' = 'user'
+        }
+        $packages = foreach ($id in $idsByScope.Keys) {
+            $reg = New-Registration -Name $id -Location 'C:\Program Files\Fixture'
+            $reg.ProductCode = "$id registration"
+            $reg.Scope = $idsByScope[$id]
+            $reg.WindowsInstaller = $false
+            $script:registrations += $reg
+            [Softwarekatalog.Tests.InstalledCatalogPackage]::new($id, @($reg.ProductCode))
+        }
+
+        $ids = @(Update-WingetPackagesSnapshot -InstalledPackages $packages)
+        $null = Update-InstalledPackagesSnapshot -WingetPackageIds $ids
+        $snapshot = Get-Content -LiteralPath $script:InstalledPackagesPath -Raw | ConvertFrom-Json
+        Assert $snapshot.WingetRefreshed
+        Assert (($snapshot.InstalledPackageIds -join ',') -eq '7zip.7zip,Mozilla.Firefox.de')
+
+        Assert-Throws { Get-WingetInstalledProductCodes -Package ([pscustomobject]@{ Id = 'Unknown.Shape' }) } 'Installed-product metadata unavailable'
+    }
     Test 'Snapshot excludes failed migrations rather than calling SYSTEM-user copies installed' {
         $script:ScopeRepairFailures = @('ArtCraft.GridCraft')
         $reg = New-Registration -Location 'C:\Program Files\Fixture'
         $reg.Scope = 'machine'
         $script:registrations = @($reg)
         $packages = foreach ($id in @('ArtCraft.GridCraft', 'Vendor.Other')) {
-            [pscustomobject]@{ Id = $id; ProductCodes = @($reg.ProductCode) }
+            [Softwarekatalog.Tests.InstalledCatalogPackage]::new($id, @($reg.ProductCode))
         }
         $ids = @(Update-WingetPackagesSnapshot -InstalledPackages $packages)
         $null = Update-InstalledPackagesSnapshot -WingetPackageIds $ids

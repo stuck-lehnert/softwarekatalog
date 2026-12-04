@@ -3495,15 +3495,21 @@ function Get-SystemProfileApplications {
 function Get-WingetInstalledProductCodes {
     param([Parameter(Mandatory)]$Package)
 
-    # The pinned module exposes the installed version as a string. Read the
-    # installed COM metadata, never the product codes of an available manifest.
-    $property = [Microsoft.WinGet.Client.Engine.PSObjects.PSCatalogPackage].GetProperty(
-        'CatalogPackageCOM', [Reflection.BindingFlags]'Instance, NonPublic'
-    )
-    if (-not $property) { throw 'Installed-product metadata unavailable in the pinned WinGet client.' }
+    # Resolve the internal property on the actual module object; its CLR type
+    # may not be visible by name from the worker's assembly load context. Use
+    # installed COM metadata, never product codes from an available manifest.
+    $instance = $Package.PSObject.BaseObject
+    $flags = [Reflection.BindingFlags]'Instance, NonPublic, DeclaredOnly'
+    for ($type = $instance.GetType(); $type; $type = $type.BaseType) {
+        $property = $type.GetProperty('CatalogPackageCOM', $flags)
+        if ($property) {
+            $installed = $property.GetValue($instance).InstalledVersion
+            if ($installed) { $installed.ProductCodes | Where-Object { $_ } | Select-Object -Unique }
+            return
+        }
+    }
 
-    $installed = $property.GetValue($Package).InstalledVersion
-    if ($installed) { $installed.ProductCodes | Where-Object { $_ } | Select-Object -Unique }
+    throw "Installed-product metadata unavailable in the pinned WinGet client (type '$($instance.GetType().FullName)')."
 }
 
 function Get-WingetPackageRegistrations {

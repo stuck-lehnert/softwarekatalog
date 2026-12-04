@@ -33,7 +33,6 @@ function Get-RegisteredApplications {
 # restricted to real registrations of the fixture; no registry/MSI data is faked.
 # ACLs, policy, request validation, disk queue, snapshots and locks are real.
 function Ensure-WingetAvailable {}
-function Get-WingetInstalledProductCodes { param($Package) $Package.ProductCodes }
 function Start-QueueWorkerIfAvailable { return $true }
 $script:cases = @()
 $failed = $false

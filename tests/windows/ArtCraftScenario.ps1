@@ -31,7 +31,6 @@ function Get-RegisteredApplications {
     & $script:readRegisteredApplications -IncludeUnnamed:$IncludeUnnamed | Where-Object { $_.ProductCode -in $script:fixtureProductCodes }
 }
 function Ensure-WingetAvailable {}
-function Get-WingetInstalledProductCodes { param($Package) $Package.ProductCodes }
 function Start-QueueWorkerIfAvailable { $true }
 # This is a test-local publisher allowlist, NOT a trust bypass. The actual MSI
 # is signed, Windows must return Valid, and hash/family/architecture are checked.
