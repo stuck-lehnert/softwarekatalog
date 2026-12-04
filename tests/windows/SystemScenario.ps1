@@ -18,7 +18,7 @@ if ($entry -lt 0) { throw 'Production entry point marker missing.' }
 # Use the deployed payload's unmodified configuration and production functions,
 # without invoking its entry point a second time.
 . ([scriptblock]::Create($source.Substring(0, $entry)))
-$script:fixtureWinget = Join-Path $Root 'winget-fixture.exe'
+. (Join-Path $PSScriptRoot 'Import-WinGetClientFixture.ps1') -Root $Root
 # Scope inventory to this run's GUID, but use the unchanged real registry reader
 # in both views/scopes (including unnamed entries). Hosted runners contain a
 # large Visual Studio/MSI estate unrelated to the fixture. Never traverse all
@@ -29,10 +29,11 @@ function Get-RegisteredApplications {
     & $script:readRegisteredApplications -IncludeUnnamed:$IncludeUnnamed |
         Where-Object { $_.ProductCode -eq $config.ProductCode }
 }
-# CLI/discovery and asynchronous worker startup are controlled. Inventory is
+# Module provisioning and asynchronous worker startup are controlled. Inventory is
 # restricted to real registrations of the fixture; no registry/MSI data is faked.
 # ACLs, policy, request validation, disk queue, snapshots and locks are real.
-function Ensure-WingetAvailable { return $script:fixtureWinget }
+function Ensure-WingetAvailable {}
+function Get-WingetInstalledProductCodes { param($Package) $Package.ProductCodes }
 function Start-QueueWorkerIfAvailable { return $true }
 $script:cases = @()
 $failed = $false

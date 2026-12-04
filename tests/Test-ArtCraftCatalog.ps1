@@ -28,10 +28,25 @@ function Complete-QueueItem { param($Id,$State,$ExitCode,$Message); $script:comp
 function Update-QueueItemProgress { param($Id,$Stage,$StageText,$IsIndeterminate) }
 function Invoke-ArtCraftInstall { param($PackageId,$QueueItemId); $script:customCalls+=@('install '+$PackageId); $script:customCode }
 function Invoke-ArtCraftUninstall { param($PackageId,$QueueItemId); $script:customCalls+=@('uninstall '+$PackageId); $script:customCode }
-function Invoke-WingetInstall { param($WingetPath,$PackageId,$QueueItemId); throw 'Competing WinGet install invoked' }
-function Invoke-WingetUninstall { param($WingetPath,$PackageId,$QueueItemId); throw 'Competing WinGet uninstall invoked' }
-function Set-WingetOutputEncoding {}
-function Invoke-WingetQuery { param($WingetPath,$Arguments); $script:wingetCalls+=@($Arguments -join ' '); [pscustomobject]@{ExitCode=0;Output=''} }
+function Invoke-WingetInstall { throw 'Competing WinGet install invoked' }
+function Invoke-WingetUninstall { throw 'Competing WinGet uninstall invoked' }
+function Get-WingetInstalledPackages {
+    [pscustomobject]@{ Id = 'ArtCraft.GridCraft'; IsUpdateAvailable = $true }
+    [pscustomobject]@{ Id = 'Vendor.Other'; IsUpdateAvailable = $true }
+}
+function Assert-WingetMachineInstallation {}
+New-Module -Name Microsoft.WinGet.Client -ScriptBlock {
+    function Update-WinGetPackage {
+        [CmdletBinding(SupportsShouldProcess)]
+        param($Id, $MatchOption, $Source, $Scope, $Mode)
+
+        if ($Id -ne 'Vendor.Other' -or $MatchOption -ne 'Equals' -or $Source -ne 'winget' -or
+            $Scope -ne 'System' -or $Mode -ne 'Silent') { throw 'Unexpected WinGet update' }
+
+        $result = [pscustomobject]@{ Status = 'Ok'; InstallerErrorCode = 0; ExtendedErrorCode = $null; RebootRequired = $false }
+        $result | Add-Member ScriptMethod Succeeded { $true } -PassThru
+    }
+} | Import-Module
 function Test([string]$Name,[scriptblock]$Body) {
     $script:BaseDir=Join-Path $root ([guid]::NewGuid().ToString('N')); Ensure-Directory $script:BaseDir
     $script:InstalledPackagesPath=Join-Path $script:BaseDir 'Installed-Packages.json'
@@ -95,7 +110,7 @@ try {
         $script:inventory=@([pscustomobject]@{PackageId='ArtCraft.GridCraft';Version='1.0.0';Architecture='arm64';Scope='machine';Healthy=$true},
             [pscustomobject]@{PackageId='ArtCraft.PdfCraft';Version='0.1.0';Architecture='x64';Scope='user';Healthy=$false})
         $script:owners=@([pscustomobject]@{PackageId='ArtCraft.GridCraft';MetadataStale=$true;LastError='Offline';LastCheckedUtc='2026-11-12T00:00:00Z'})
-        Assert (Update-InstalledPackagesSnapshot '')
+        Assert (Update-InstalledPackagesSnapshot -WingetPackageIds $null)
         $s=Get-Content $script:InstalledPackagesPath -Raw | ConvertFrom-Json
         Assert ($s.InstalledPackageIds -contains 'Vendor.Keep' -and $s.InstalledPackageIds -contains 'ArtCraft.GridCraft')
         Assert ($s.InstalledPackageIds -notcontains 'ArtCraft.PdfCraft' -and -not $s.WingetRefreshed)
@@ -109,22 +124,21 @@ try {
     }
     Test 'Malformed previous inventory is preserved in quarantine and rebuilt' {
         Set-Content $script:InstalledPackagesPath '[broken'
-        Assert (Update-InstalledPackagesSnapshot '')
+        Assert (Update-InstalledPackagesSnapshot -WingetPackageIds $null)
         Assert (@(Get-ChildItem $script:BaseDir -Filter 'Installed-Packages.corrupt-*.json').Count -eq 1)
         $s=Get-Content $script:InstalledPackagesPath -Raw | ConvertFrom-Json
         Assert (@($s.InstalledPackageIds).Count -eq 0)
     }
     Test 'WinGet only upgrades other packages; custom identities never reach it' {
-        Set-Content $script:InstalledPackagesPath '{"InstalledPackageIds":["ArtCraft.GridCraft","Vendor.Other"]}'
-        Assert ((Invoke-WingetUpgradeAll fake) -eq 0)
-        Assert ($script:wingetCalls.Count -eq 1 -and $script:wingetCalls[0] -match '--id Vendor.Other ')
-        Assert ($script:wingetCalls[0] -notmatch '--all|ArtCraft')
+        $result = Invoke-WingetUpgradeAll -MachinePackageIds @('ArtCraft.GridCraft', 'Vendor.Other')
+        Assert ($result.ExitCode -eq 0)
+        Assert (($script:log -join "`n") -match "Update.*Vendor.Other")
     }
     Test 'Ownership after checkbox-off still excludes an adopted package from WinGet' {
         $script:policy.EnableArtCraft=0; $script:owners=@([pscustomobject]@{PackageId='ArtCraft.GridCraft'})
-        Set-Content $script:InstalledPackagesPath '{"InstalledPackageIds":["ArtCraft.GridCraft","Vendor.Other"]}'
-        Assert ((Invoke-WingetUpgradeAll fake) -eq 0)
-        Assert ($script:wingetCalls.Count -eq 1 -and $script:wingetCalls[0] -notmatch 'ArtCraft')
+        $result = Invoke-WingetUpgradeAll -MachinePackageIds @('ArtCraft.GridCraft', 'Vendor.Other')
+        Assert ($result.ExitCode -eq 0)
+        Assert (($script:log -join "`n") -match "Update.*Vendor.Other")
     }
     Test 'Old WinGet repair intent bridges even after the old product is already removed' {
         Set-Content $script:ScopeRepairPath '[{"PackageId":"ArtCraft.GridCraft","StartedAt":"2026-11-13"}]'

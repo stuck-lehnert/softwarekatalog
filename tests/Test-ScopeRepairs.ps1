@@ -46,6 +46,9 @@ function Test([string]$Name, [scriptblock]$Body) {
     $script:registrations = @()
     $script:machineInstalled = $false
     $script:installCode = 0
+    $script:exportCode = 0
+    $script:retainRegistration = $false
+    $script:operationHistory = @()
     $script:ScopeRepairFailures = @()
     $script:MsiInspectionFailures = @()
     $script:BaseDir = Join-Path $script:tempRoot ([Guid]::NewGuid().ToString('N'))
@@ -84,61 +87,92 @@ function Get-MsiRegistrationEvidence {
         ExecutablePaths = @('C:\Windows\System32\config\systemprofile\AppData\Local\Programs\ArtCraft\GridCraft\gridcraft.exe')
     }
 }
-function Test-WingetMachineInstallation { param($WingetPath, $PackageId) return $script:machineInstalled }
-function Invoke-WingetQuery {
-    param($WingetPath, $Arguments)
-    $script:events += ($Arguments -join ' ')
-    if ($Arguments[0] -eq 'uninstall') {
-        Assert (Test-Path -LiteralPath $script:ScopeRepairPath) 'Journal must precede uninstall'
-        $script:registrations = @()
+function Test-WingetMachineInstallation { return $script:machineInstalled }
+function Test-ArtCraftManagedPackage { return $false }
+function Get-WingetInstalledProductCodes { param($Package) $Package.ProductCodes }
+function Get-WingetInstalledPackages {
+    param($PackageId)
+    if ($script:registrations.Count -and $PackageId) {
+        [pscustomobject]@{ Id = $PackageId; ProductCodes = @($script:registrations.ProductCode | Select-Object -Unique) }
     }
-    [pscustomobject]@{ ExitCode = 0; Output = 'GridCraft ArtCraft.GridCraft 0.16.0 winget' }
 }
-# Keep the real install/upgrade implementations available for argument tests.
+function Complete-QueueItem {
+    param($Id, $State, $ExitCode, $Message)
+    $script:operationHistory += [pscustomobject]@{ State = $State; ExitCode = $ExitCode; Message = $Message }
+}
+function New-QueueItem { [pscustomobject]@{ Id = 'repair'; CreatedAt = 'now'; StartedAt = '' } }
+function Get-QueueItemPath { 'repair.json' }
+function Write-QueueItemFile {}
+function Update-QueueItemProgress {}
+$script:QueueRunningDir = ''
 $realInstall = ${function:Invoke-WingetInstall}
 $realMachineTest = [scriptblock]::Create(($ast.EndBlock.Statements | Where-Object {
     $_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -eq 'Test-WingetMachineInstallation'
 }).Body.Extent.Text.TrimStart('{').TrimEnd('}'))
 function Invoke-WingetInstall {
-    param($WingetPath, $PackageId)
+    param($PackageId, $Version)
+    Assert ($Version -eq '1.0') 'Reinstall must use the exported source version'
     $script:events += 'machine-install'
-    $script:machineInstalled = ($script:installCode -eq 0)
+    $script:machineInstalled = $script:installCode -in @(0, 3010)
     return $script:installCode
 }
+function Invoke-WingetTargetUninstall {
+    param($Target, $PackageId)
+    Assert (Test-Path -LiteralPath $script:ScopeRepairPath) 'Journal must precede uninstall'
+    $script:events += "uninstall $PackageId $($Target.Registration.Scope) $($Target.Registration.ProductCode)"
+    if (-not $script:retainRegistration) { $script:registrations = @() }
+    return 0
+}
+
+$null = New-Module -Name Microsoft.WinGet.Client {
+    function Find-WinGetPackage {
+        [CmdletBinding()]param($Id, $MatchOption, $Source)
+        if ($MatchOption -ne 'Equals' -or $Source -ne 'winget') { throw 'Incorrect source lookup' }
+        [pscustomobject]@{ Id = $Id; AvailableVersions = @('1.0') }
+    }
+    function Export-WinGetPackage {
+        [CmdletBinding(SupportsShouldProcess)]
+        param($Id, $MatchOption, $Source, $Version, $Scope, $DownloadDirectory, [switch]$SkipDependencies)
+        if ($MatchOption -ne 'Equals' -or $Source -ne 'winget' -or $Version -ne '1.0' -or $Scope -ne 'System') { throw 'Incorrect export options' }
+        & $driver.Export $Id $DownloadDirectory
+    }
+    function Install-WinGetPackage {
+        [CmdletBinding(SupportsShouldProcess)]
+        param($Id, $Source, $MatchOption, $Scope, $Mode, $Version, $Custom)
+        & $driver.Mutate 'Install' $PSBoundParameters
+    }
+    function Update-WinGetPackage {
+        [CmdletBinding(SupportsShouldProcess)]
+        param($Id, $Source, $MatchOption, $Scope, $Mode, $Custom)
+        & $driver.Mutate 'Update' $PSBoundParameters
+    }
+} | Import-Module
+
+function New-OperationResult([int]$Code) {
+    [pscustomobject]@{
+        Status = if ($Code -in @(0, 3010)) { 'Ok' } else { 'Error' }
+        InstallerErrorCode = $Code; ExtendedErrorCode = $null; RebootRequired = $Code -eq 3010
+    } | Add-Member ScriptMethod Succeeded { $this.Status -eq 'Ok' } -PassThru
+}
+$driver = @{
+    Export = {
+        param($Id, $Directory)
+        $script:events += "export $Id"
+        if ($script:exportCode -eq 0) { Set-Content -LiteralPath (Join-Path $Directory 'installer.msi') -Value 'fixture' }
+        New-OperationResult $script:exportCode
+    }
+    Mutate = {
+        param($Operation, $Parameters)
+        Assert ($Parameters.Scope -eq 'System' -and $Parameters.Mode -eq 'Silent' -and
+            $Parameters.MatchOption -eq 'Equals' -and $Parameters.Source -eq 'winget')
+        $script:events += "$Operation $($Parameters.Id) $($Parameters['Custom'])".TrimEnd()
+        New-OperationResult $script:installCode
+    }
+}
+$fixtureModule = Get-Module Microsoft.WinGet.Client
+& $fixtureModule { param($Driver) $script:driver = $Driver } $driver
 
 try {
-    Test 'Plausible WindowsApps names and architecture strings do not authenticate a WinGet path' {
-        $arm = 'C:\Program Files\WindowsApps\Microsoft.DesktopAppInstaller_1.9.0.0_arm64__8wekyb3d8bbwe\winget.exe'
-        $x64 = 'C:\Program Files\WindowsApps\Microsoft.DesktopAppInstaller_9.99.0.0_x64__8wekyb3d8bbwe\winget.exe'
-        $alias = 'C:\Users\SYSTEM\AppData\Local\Microsoft\WindowsApps\winget.exe'
-        Assert ($null -eq (Select-WingetPath -Candidates @($x64, $alias, $arm) -NativeArchitecture arm64))
-        Assert ($null -eq (Select-WingetPath -Candidates @($arm, $x64) -NativeArchitecture x64))
-        Assert ($null -eq (Select-WingetPath -Candidates @($arm, $x64) -NativeArchitecture x86))
-    }
-    Test 'Higher path versions and duplicate unauthenticated candidates cannot gain priority' {
-        $old = 'C:\Program Files\WindowsApps\Microsoft.DesktopAppInstaller_1.9.0.0_arm64__8wekyb3d8bbwe\winget.exe'
-        $new = $old.Replace('1.9.0.0', '1.23.0.0')
-        $x64 = $new.Replace('_arm64_', '_x64_')
-        $x86 = $new.Replace('_arm64_', '_x86_')
-        Assert ($null -eq (Select-WingetPath -Candidates @($old, $new, $new) -NativeArchitecture arm64))
-        Assert ($null -eq (Select-WingetPath -Candidates @($x86, $x64) -NativeArchitecture arm64))
-        Assert ($null -eq (Select-WingetPath -Candidates @($x86, $x64) -NativeArchitecture x64))
-        Assert ($null -eq (Select-WingetPath -Candidates @() -NativeArchitecture arm64))
-    }
-    Test 'Native OS architecture is independent of PowerShell process bitness' {
-        if ($env:OS -eq 'Windows_NT') {
-            $actual = Get-NativeWindowsArchitecture
-            Assert ($actual -in @('x86', 'x64', 'arm64'))
-            if ($env:SOFTKAT_EXPECTED_OS_ARCH) { Assert ($actual -eq $env:SOFTKAT_EXPECTED_OS_ARCH) }
-        } else {
-            $architectureSource = @($ast.FindAll({
-                param($node)
-                $node -is [Management.Automation.Language.StringConstantExpressionAst] -and
-                    $node.Value -match 'public static class NativeArchitecture'
-            }, $true))[0].Value
-            if (-not ('Softwarekatalog.NativeArchitecture' -as [type])) { Add-Type -TypeDefinition $architectureSource }
-        }
-    }
     Test 'Native MSI declarations compile and use context-aware APIs' {
         $nativeSource = @($ast.FindAll({
             param($node)
@@ -223,62 +257,54 @@ try {
     Test 'GridCraft MSI identity maps even without winget correlation or matching catalog display name' {
         $reg = New-Registration
         $candidate = @(Get-SystemProfileApplications -Registrations @($reg))[0]
-        $app = Find-SystemProfileCatalogApp fake $candidate $script:catalog @($reg)
+        $app = Find-SystemProfileCatalogApp $candidate $script:catalog @($reg)
         Assert ($app.PackageId -eq 'ArtCraft.GridCraft')
-        Assert (@(Find-SystemProfileCatalogApp fake $candidate @() @($reg)).Count -eq 0) 'Policy required'
+        Assert (@(Find-SystemProfileCatalogApp $candidate @() @($reg)).Count -eq 0) 'Policy required'
     }
     Test 'PDFCraft shares explicit MSI scope handling and stable verified identity' {
         $script:catalog = @([pscustomobject]@{ PackageId = 'ArtCraft.PdfCraft'; Alias = 'pdf'; DisplayName = 'Custom PDF label' })
         $reg = New-Registration -Name PdfCraft
         $candidate = [pscustomobject]@{ Registration = $reg; MsiEvidence = [pscustomobject]@{ UpgradeCode = '{EA00C367-7270-4C50-9D8B-A7A5C88AD27F}' } }
-        Assert ((Find-SystemProfileCatalogApp fake $candidate $script:catalog @($reg)).PackageId -eq 'ArtCraft.PdfCraft')
-        Assert ((@(Get-MachineInstallerArguments ArtCraft.PdfCraft) -join ' ') -eq '--custom ALLUSERS=1')
-        Assert (@(Get-MachineInstallerArguments ArtCraft.UnverifiedExe).Count -eq 0) 'Never send MSI properties to arbitrary ArtCraft EXEs'
+        Assert ((Find-SystemProfileCatalogApp $candidate $script:catalog @($reg)).PackageId -eq 'ArtCraft.PdfCraft')
     }
-    Test 'Generic package uses exact winget correlation, not catalog display name' {
-        function Get-MsiRegistrationEvidence { return $null }
+    Test 'Generic package requires exact installed ID and unique product registration' {
         $reg = New-Registration -Name 'Some app'
         $reg.WindowsInstaller = $false
         $script:catalog = @([pscustomobject]@{ PackageId = 'Vendor.App'; Alias = 'a'; DisplayName = 'Different' })
-        function Invoke-WingetQuery {
-            param($WingetPath, $Arguments)
-            Assert ($Arguments -contains '--exact')
-            Assert ($Arguments -contains '--scope')
-            [pscustomobject]@{ ExitCode = 0; Output = "Name Id Version`nSome app Vendor.App 1.0" }
-        }
+        $package = [pscustomobject]@{ Id = 'Vendor.App'; ProductCodes = @($reg.ProductCode) }
         $candidate = [pscustomobject]@{ Registration = $reg; MsiEvidence = $null }
-        Assert ((Find-SystemProfileCatalogApp fake $candidate $script:catalog @($reg)).PackageId -eq 'Vendor.App')
-        $duplicate = New-Registration -Name 'Some app'
-        $duplicate.ProductCode = 'other-registration'
-        Assert (@(Find-SystemProfileCatalogApp fake $candidate $script:catalog @($reg, $duplicate)).Count -eq 0)
-        function Invoke-WingetQuery { [pscustomobject]@{ ExitCode = 0; Output = 'Some app Vendor.App.Other 1.0' } }
-        Assert (@(Find-SystemProfileCatalogApp fake $candidate $script:catalog @($reg)).Count -eq 0) 'Reject ID prefixes'
+        Assert ((Find-SystemProfileCatalogApp $candidate $script:catalog @($reg) @($package)).PackageId -eq 'Vendor.App')
+        $duplicate = New-Registration
+        $duplicate.Scope = 'machine'
+        Assert (@(Find-SystemProfileCatalogApp $candidate $script:catalog @($reg, $duplicate) @($package)).Count -eq 0)
+        $package.Id = 'Vendor.App.Other'
+        Assert (@(Find-SystemProfileCatalogApp $candidate $script:catalog @($reg) @($package)).Count -eq 0) 'Reject ID prefixes'
     }
     Test 'Migration downloads, journals, uninstalls exact user product, installs and verifies' {
         $script:registrations = @(New-Registration)
-        Invoke-SystemProfileRepairs fake
-        Assert ($script:events[0] -match '^download .*--scope machine')
-        Assert ($script:events[1] -match '^uninstall .*--product-code .*--scope user')
+        Invoke-SystemProfileRepairs
+        Assert ($script:events[0] -match '^export ArtCraft.GridCraft$')
+        Assert ($script:events[1] -match '^uninstall ArtCraft.GridCraft user \{')
         Assert ($script:events[2] -eq 'machine-install')
         Assert-EmptyRepairJournal
         Assert ($script:ScopeRepairFailures.Count -eq 0)
         $script:events = @()
-        Invoke-SystemProfileRepairs fake
+        Invoke-SystemProfileRepairs
         Assert ($script:events.Count -eq 0) 'Second pass must be idempotent'
     }
     Test 'Mislocated machine registration is repaired too, not only per-user registrations' {
         $reg = New-Registration
         $reg.Scope = 'machine'
         $script:registrations = @($reg)
-        Invoke-SystemProfileRepairs fake
-        Assert ($script:events[1] -match '^uninstall .*--scope machine')
+        Invoke-SystemProfileRepairs
+        Assert ($script:events[1] -match '^uninstall ArtCraft.GridCraft machine \{')
         Assert ($script:events[2] -eq 'machine-install')
         Assert ($script:ScopeRepairFailures.Count -eq 0)
     }
     Test 'No machine installer/network failure retains original installation' {
         $script:registrations = @(New-Registration)
-        function Invoke-WingetQuery { [pscustomobject]@{ ExitCode = 1; Output = '' } }
-        Invoke-SystemProfileRepairs fake
+        $script:exportCode = 1
+        Invoke-SystemProfileRepairs
         Assert ($script:registrations.Count -eq 1)
         Assert (-not (Test-Path $script:ScopeRepairPath))
         Assert ($script:ScopeRepairFailures -contains 'ArtCraft.GridCraft')
@@ -286,20 +312,20 @@ try {
     Test 'Failed reinstall persists intent and resumes even with old registration gone' {
         $script:registrations = @(New-Registration)
         $script:installCode = 42
-        Invoke-SystemProfileRepairs fake
+        Invoke-SystemProfileRepairs
         Assert ($script:registrations.Count -eq 0)
         Assert (@(Get-Content $script:ScopeRepairPath -Raw | ConvertFrom-Json).Count -eq 1)
         Assert ($script:ScopeRepairFailures -contains 'ArtCraft.GridCraft')
         $script:installCode = 0
         $script:events = @()
-        Invoke-SystemProfileRepairs fake
+        Invoke-SystemProfileRepairs
         Assert ($script:events.Count -eq 2) 'Resume: download and install, no second uninstall'
         Assert-EmptyRepairJournal
     }
     Test 'Retained uninstall registration blocks reinstall and leaves repair intent' {
         $script:registrations = @(New-Registration)
-        function Invoke-WingetQuery { [pscustomobject]@{ ExitCode = 0; Output = '' } }
-        Invoke-SystemProfileRepairs fake
+        $script:retainRegistration = $true
+        Invoke-SystemProfileRepairs
         Assert (-not $script:machineInstalled)
         Assert ($script:ScopeRepairFailures.Count -eq 1)
         Assert (Test-Path $script:ScopeRepairPath)
@@ -307,14 +333,14 @@ try {
     Test 'Existing valid machine copy is kept when removing a stray SYSTEM-user copy' {
         $script:registrations = @(New-Registration)
         $script:machineInstalled = $true
-        Invoke-SystemProfileRepairs fake
+        Invoke-SystemProfileRepairs
         Assert ($script:events.Count -eq 2) 'Only preflight and old-user uninstall, no machine reinstall'
         Assert ($script:machineInstalled)
         Assert ($script:ScopeRepairFailures.Count -eq 0)
     }
     Test 'Pending intent cannot reinstall packages removed from policy' {
         Write-ScopeRepairJournal @([pscustomobject]@{ PackageId = 'Removed.App' })
-        Invoke-SystemProfileRepairs fake
+        Invoke-SystemProfileRepairs
         Assert ($script:events.Count -eq 0)
         Assert ((Get-Content $script:ScopeRepairPath -Raw) -match 'Removed.App')
     }
@@ -322,20 +348,20 @@ try {
         $script:registrations = @(New-Registration)
         function Get-MsiRegistrationEvidence { return $null }
         function Invoke-WingetQuery { [pscustomobject]@{ ExitCode = 0; Output = 'Unlisted.App' } }
-        Invoke-SystemProfileRepairs fake
+        Invoke-SystemProfileRepairs
         Assert ($script:registrations.Count -eq 1)
         Assert (-not (Test-Path $script:ScopeRepairPath))
     }
     Test 'Policy disabled and non-SYSTEM execution cannot mutate installations' {
         function Test-RunningAsLocalSystem { return $false }
-        Assert-Throws { Invoke-SystemProfileRepairs fake } 'LocalSystem'
+        Assert-Throws { Invoke-SystemProfileRepairs } 'LocalSystem'
         function Test-SoftwareCatalogPolicyEnabled { return $false }
-        Invoke-SystemProfileRepairs fake
+        Invoke-SystemProfileRepairs
         Assert ($script:events.Count -eq 0)
     }
     Test 'Corrupt journal fails closed' {
         Set-Content $script:ScopeRepairPath -Value '{ broken json'
-        Assert-Throws { Invoke-SystemProfileRepairs fake } '.'
+        Assert-Throws { Invoke-SystemProfileRepairs } '.'
         Assert ($script:events.Count -eq 0)
     }
     Test 'Journal loading tolerates Windows PowerShell 5.1 non-enumerating JSON arrays' {
@@ -347,104 +373,87 @@ try {
             }
         }
         Write-ScopeRepairJournal -Entries @()
-        Invoke-SystemProfileRepairs fake
+        Invoke-SystemProfileRepairs
         Assert ($script:events.Count -eq 0)
         Add-ScopeRepairIntent -PackageId 'Removed.App'
         Add-ScopeRepairIntent -PackageId 'Other.RemovedApp'
-        Invoke-SystemProfileRepairs fake
+        Invoke-SystemProfileRepairs
         Assert ($script:events.Count -eq 0)
         $journalText = Get-Content $script:ScopeRepairPath -Raw
         Assert ($journalText -match 'Removed.App' -and $journalText -match 'Other.RemovedApp')
     }
-    Test 'MSI fallback only for missing correlation, using registered GUID and no arbitrary command' {
-        $reg = New-Registration
-        function Invoke-WingetQuery { [pscustomobject]@{ ExitCode = -1978335212; Output = '' } }
-        function Join-Path { param($Path, $ChildPath) return "$Path\$ChildPath" }
-        function Start-Process {
-            param($FilePath, $ArgumentList, [switch]$Wait, [switch]$PassThru)
-            Assert ($FilePath -eq 'C:\Windows\System32\msiexec.exe')
-            Assert (($ArgumentList -join ' ') -eq "/x $($reg.ProductCode) /qn /norestart")
-            [pscustomobject]@{ ExitCode = 0 }
-        }
-        Uninstall-SystemProfileApplication fake ArtCraft.GridCraft $reg
-        function Invoke-WingetQuery { [pscustomobject]@{ ExitCode = 1603; Output = '' } }
-        function Start-Process { throw 'Fallback must not run for an arbitrary installer error' }
-        Assert-Throws { Uninstall-SystemProfileApplication fake ArtCraft.GridCraft $reg } 'returned 1603'
-        $reg.ProductCode = 'not-a-guid & bad.exe'
-        function Invoke-WingetQuery { [pscustomobject]@{ ExitCode = -1978335212; Output = '' } }
-        Assert-Throws { Uninstall-SystemProfileApplication fake ArtCraft.GridCraft $reg } 'returned'
-    }
-    Test 'Real install arguments retain machine/source/silent flags and append ALLUSERS only for verified MSI profiles' {
-        function Fake-Winget { $script:nativeArgs = @($args); $global:LASTEXITCODE = 0 }
-        function Set-WingetOutputEncoding {}
-        function Test-WingetMachineInstallation { return $true }
-        function Get-SystemProfileApplications { return @() }
-        $result = & $realInstall -WingetPath Fake-Winget -PackageId ArtCraft.GridCraft
-        Assert ($result -eq 0)
-        $line = $script:nativeArgs -join ' '
-        Assert ($line -match '--scope machine')
-        Assert ($line -match '--source winget')
-        Assert ($line -match '--custom ALLUSERS=1')
-        Assert ($line -notmatch '--override')
-        $null = & $realInstall -WingetPath Fake-Winget -PackageId ArtCraft.PdfCraft
-        Assert (($script:nativeArgs -join ' ') -match '--custom ALLUSERS=1')
-        $null = & $realInstall -WingetPath Fake-Winget -PackageId Vendor.Other
-        Assert ($script:nativeArgs -notcontains '--custom')
-        function Test-WingetMachineInstallation { return $false }
-        Assert-Throws { & $realInstall -WingetPath Fake-Winget -PackageId ArtCraft.GridCraft } 'could not be verified'
-        Assert ($script:ScopeRepairFailures -contains 'ArtCraft.GridCraft')
-        Assert (Test-Path $script:ScopeRepairPath) 'False success must retain repair intent'
-    }
-    Test 'Reported machine success with payload in SYSTEM AppData is rejected and journaled' {
-        function Fake-Winget { $global:LASTEXITCODE = 0 }
-        function Set-WingetOutputEncoding {}
-        function Test-WingetMachineInstallation { return $true }
+    Test 'Repair records installation success and restart in job history' {
         $script:registrations = @(New-Registration)
-        Assert-Throws { & $realInstall -WingetPath Fake-Winget -PackageId ArtCraft.GridCraft } 'SYSTEM AppData'
+        $script:installCode = 3010
+        Invoke-SystemProfileRepairs
+        Assert ($script:operationHistory.Count -eq 1)
+        Assert ($script:operationHistory[0].State -eq 'Succeeded')
+        Assert ($script:operationHistory[0].ExitCode -eq 3010)
+        Assert ($script:operationHistory[0].Message -match 'Neustart erforderlich')
+        Assert-EmptyRepairJournal
+    }
+    Test 'Uninstall refuses user-only, SYSTEM-profile and ambiguous registrations' {
+        $reg = New-Registration
+        $script:registrations = @($reg)
+        Assert-Throws { Get-WingetUninstallTarget ArtCraft.GridCraft } 'not a verified machine'
+        $reg.Scope = 'machine'
+        Assert-Throws { Get-WingetUninstallTarget ArtCraft.GridCraft } 'not a verified machine'
+        $reg.InstallLocation = ''
+        Assert-Throws { Get-WingetUninstallTarget ArtCraft.GridCraft } 'not a verified machine'
+        $reg.InstallLocation = 'C:\Program Files\GridCraft'
+        Assert ((Get-WingetUninstallTarget ArtCraft.GridCraft).Registration -eq $reg)
+        $script:registrations += New-Registration
+        Assert-Throws { Get-WingetUninstallTarget ArtCraft.GridCraft } 'No unique uninstall registration'
+    }
+    Test 'Install uses exact silent system options and adds ALLUSERS only for known MSI profiles' {
+        foreach ($id in @('ArtCraft.GridCraft', 'ArtCraft.PdfCraft', 'Vendor.Other')) {
+            Assert ((& $realInstall -PackageId $id) -eq 0)
+        }
+        Assert (($script:events -join '; ') -eq 'Install ArtCraft.GridCraft ALLUSERS=1; Install ArtCraft.PdfCraft ALLUSERS=1; Install Vendor.Other')
+    }
+    Test 'Reported success without a verified machine registration is journaled' {
+        Assert-Throws { Assert-WingetMachineInstallation ArtCraft.GridCraft 3010 } 'could not be verified.*Neustart erforderlich'
         Assert ($script:ScopeRepairFailures -contains 'ArtCraft.GridCraft')
         Assert (Test-Path $script:ScopeRepairPath)
     }
-    Test 'Machine verification requires exact winget scope and each verified vendor executable' {
-        function Invoke-WingetQuery {
-            param($WingetPath, $Arguments)
-            Assert (($Arguments -join ' ') -match '--scope machine')
-            $id = $Arguments[[array]::IndexOf($Arguments, '--id') + 1]
-            [pscustomobject]@{ ExitCode = 0; Output = "Application $id 0.16.0" }
-        }
-        function Join-Path { param($Path, $ChildPath) "$Path\$ChildPath" }
-        function Test-Path { param($LiteralPath) return $script:payloadExists -and $LiteralPath -eq $script:expectedPayload }
-        $oldProgramFiles = $env:ProgramFiles
-        $env:ProgramFiles = 'C:\Program Files'
+    Test 'Machine verification requires both the machine registration and the known MSI payload' {
+        $reg = New-Registration
+        $reg.Scope = 'machine'
+        $script:registrations = @($reg)
+        $previousProgramW6432 = $env:ProgramW6432
+        $previousProgramFiles = $env:ProgramFiles
+        $previousProgramFilesX86 = ${env:ProgramFiles(x86)}
         try {
-            foreach ($profile in @(
-                @{ Id = 'ArtCraft.GridCraft'; Exe = 'ArtCraft\GridCraft\gridcraft.exe' }
-                @{ Id = 'ArtCraft.PdfCraft'; Exe = 'ArtCraft\PdfCraft\pdfcraft.exe' }
-            )) {
-                $script:expectedPayload = "C:\Program Files\$($profile.Exe)"
-                $script:payloadExists = $false
-                Assert (-not (& $realMachineTest fake $profile.Id))
-                $script:payloadExists = $true
-                Assert (& $realMachineTest fake $profile.Id)
-            }
-        } finally { $env:ProgramFiles = $oldProgramFiles }
-    }
-    Test 'Legacy WinGet upgrades use individual ALLUSERS commands without a competing blanket upgrade' {
-        Set-Content $script:InstalledPackagesPath -Value '{"InstalledPackageIds":["ArtCraft.GridCraft","ArtCraft.PdfCraft"]}'
-        $script:machineInstalled = $true
-        function Invoke-WingetQuery {
-            param($WingetPath, $Arguments)
-            $script:events += ($Arguments -join ' ')
-            [pscustomobject]@{ ExitCode = -1978335189; Output = '' }
+            $env:ProgramW6432 = $script:BaseDir
+            $env:ProgramFiles = $script:BaseDir
+            ${env:ProgramFiles(x86)} = $script:BaseDir
+            $reg.InstallLocation = 'C:\Program Files\GridCraft'
+            Assert (-not (& $realMachineTest -PackageId ArtCraft.GridCraft))
+
+            $directory = New-Item -Path (Join-Path $script:BaseDir 'ArtCraft\GridCraft') -ItemType Directory -Force
+            $null = New-Item -Path (Join-Path $directory.FullName 'gridcraft.exe') -ItemType File
+            Assert (& $realMachineTest -PackageId ArtCraft.GridCraft)
+
+            $reg.InstallLocation = 'C:\Windows\System32\config\systemprofile\AppData\Local\GridCraft'
+            Assert (-not (& $realMachineTest -PackageId ArtCraft.GridCraft))
         }
-        function Fake-Winget { $script:events += ($args -join ' '); $global:LASTEXITCODE = 0 }
-        function Set-WingetOutputEncoding {}
-        Assert ((Invoke-WingetUpgradeAll Fake-Winget) -eq 0)
-        Assert ($script:events[0] -match '^upgrade --id ArtCraft.GridCraft .*--custom ALLUSERS=1')
-        Assert ($script:events[1] -match '^upgrade --id ArtCraft.PdfCraft .*--custom ALLUSERS=1')
-        Assert ($script:events.Count -eq 2)
-        Assert (@($script:events | Where-Object { $_ -match '--all' }).Count -eq 0)
-        $script:ScopeRepairFailures = @('ArtCraft.GridCraft')
-        Assert-Throws { Invoke-WingetUpgradeAll Fake-Winget } 'repairs failed'
+        finally {
+            $env:ProgramW6432 = $previousProgramW6432
+            $env:ProgramFiles = $previousProgramFiles
+            ${env:ProgramFiles(x86)} = $previousProgramFilesX86
+        }
+    }
+    Test 'WinGet updates only verified machine IDs with individual exact calls' {
+        $script:machineInstalled = $true
+        function Get-WingetInstalledPackages {
+            foreach ($id in @('ArtCraft.GridCraft', 'ArtCraft.PdfCraft', 'User.Only')) {
+                [pscustomobject]@{ Id = $id; IsUpdateAvailable = $true }
+            }
+        }
+        $script:installCode = 3010
+        $result = Invoke-WingetUpgradeAll -MachinePackageIds @('ArtCraft.GridCraft', 'ArtCraft.PdfCraft')
+        Assert ($result.ExitCode -eq 0 -and $result.RebootRequired)
+        Assert (($script:events -join '; ') -eq 'Update ArtCraft.GridCraft ALLUSERS=1; Update ArtCraft.PdfCraft ALLUSERS=1')
     }
     Test 'Installed and required sets retain set semantics for zero, one and multiple values' {
         $set = Get-InstalledPackageIdSet
@@ -461,13 +470,14 @@ try {
     }
     Test 'Snapshot excludes failed migrations rather than calling SYSTEM-user copies installed' {
         $script:ScopeRepairFailures = @('ArtCraft.GridCraft')
-        function Fake-Winget {
-            $pathIndex = [array]::IndexOf($args, '--output') + 1
-            Set-Content -LiteralPath $args[$pathIndex] -Value '{"Sources":[{"Packages":[{"PackageIdentifier":"ArtCraft.GridCraft"},{"PackageIdentifier":"Vendor.Other"}]}]}'
-            $global:LASTEXITCODE = 0
+        $reg = New-Registration -Location 'C:\Program Files\Fixture'
+        $reg.Scope = 'machine'
+        $script:registrations = @($reg)
+        $packages = foreach ($id in @('ArtCraft.GridCraft', 'Vendor.Other')) {
+            [pscustomobject]@{ Id = $id; ProductCodes = @($reg.ProductCode) }
         }
-        function Set-WingetOutputEncoding {}
-        Assert (Update-InstalledPackagesSnapshot -WingetPath Fake-Winget)
+        $ids = @(Update-WingetPackagesSnapshot -InstalledPackages $packages)
+        $null = Update-InstalledPackagesSnapshot -WingetPackageIds $ids
         $set = Get-InstalledPackageIdSet
         Assert ($set.Contains('Vendor.Other'))
         Assert (-not $set.Contains('ArtCraft.GridCraft'))
@@ -478,7 +488,7 @@ try {
         function Test-UserInstallsAllowed { return $true }
         function Test-ServerOperatingSystem { return $false } # OS boundary; authorization has its own suite.
         $item = [pscustomobject]@{ Action = 'Install'; Alias = 'grid'; Id = 'test' }
-        Assert-Throws { Invoke-QueuedItem -Item $item -WingetPath fake } 'repair.*failed'
+        Assert-Throws { Invoke-QueuedItem -Item $item -WingetPackageIds @() } 'repair.*failed'
         Assert ($script:events.Count -eq 0)
     }
     Test 'Worker repairs before snapshot/installed shortcut and deployment starts inventory without pending work' {

@@ -170,13 +170,45 @@ service. Status requests and the existing uninstall policy are unchanged.
 
 ## Machine Scope and Existing SYSTEM-profile Installations
 
-All normal installs, uninstalls and upgrades already use `--scope machine`.
-This selects an eligible WinGet installer; it is not a universal instruction
-that converts every installer into an all-users installation.
+The SYSTEM worker uses **Microsoft.WinGet.Client 1.12.440**, not `winget.exe`.
+The queue task reuses native PowerShell 7.4 or newer at the machine-wide path
+`%ProgramFiles%\PowerShell\7\pwsh.exe`. If it is missing or too old, the task
+installs Microsoft's pinned PowerShell 7.6.10 LTS MSI for the native Windows
+architecture. This requires SYSTEM access to GitHub Releases. The task checks
+the pinned SHA-256 and Microsoft Authenticode signature before running the MSI
+silently and without an automatic reboot. It records the installer exit code
+and reboot requirement in `service.log` and retains the `PowerShell7-*.log`
+MSI log in the same directory.
+
+Windows PowerShell 5.1 remains the task entry point because the task must
+start even before PowerShell 7 is available. It runs the WinGet worker in
+PowerShell 7 under the same SYSTEM identity. If provisioning fails, WinGet
+work is deferred for a later retry; ArtCraft can still run independently.
+
+If the pinned module is missing, the worker installs it for `AllUsers` from
+PowerShell Gallery. If SYSTEM cannot reach the gallery, an administrator can
+run `Install-Module Microsoft.WinGet.Client -RequiredVersion 1.12.440 -Scope AllUsers -Repository PSGallery`
+in elevated PowerShell 7 before deployment. In either case, the worker checks
+the `winget` community source as LocalSystem before querying installed packages.
+See [Microsoft's SYSTEM-context guidance](https://learn.microsoft.com/en-us/windows/package-manager/winget/troubleshooting#system-context).
+
+WinGet installs and upgrades use exact package IDs, `-Scope System` and
+`-Mode Silent`. Scope selects an eligible installer; it does not convert an
+arbitrary installer into an all-users installation. `Uninstall-WinGetPackage`
+has no scope parameter. The worker only uninstalls a package when the installed
+WinGet object maps unambiguously to a machine registration outside SYSTEM's
+profile.
+
+If the source check or `Get-WinGetPackage` fails, `Installed-Packages.json`
+reports `WingetRefreshed: false`. The last known IDs may still be shown for
+display, but never drive required-software enforcement or WinGet queue items.
+WinGet work stays pending until a new inventory succeeds; the worker backs off
+for five minutes between failed inventory attempts. The direct ArtCraft provider
+continues with its independent inventory and queue items.
 
 For `ArtCraft.GridCraft` and `ArtCraft.PdfCraft`, the vendor's dual-context MSI defaults to per-user.
-The client therefore **appends** `--custom "ALLUSERS=1"` to its machine install
-and upgrade commands. It does not use `--override`, change WinGet settings,
+The client therefore **appends** `-Custom 'ALLUSERS=1'` to its WinGet machine install
+and upgrade commands. It does not use `-Override`, change WinGet settings,
 or send MSI properties to unrelated EXE installers. These verified MSI packages
 are upgraded individually with that property. All remaining WinGet packages
 are also upgraded individually, excluding IDs owned by the ArtCraft provider.
@@ -213,20 +245,22 @@ The repair pass:
    It does not use `Win32_Product`.
 2. Maps a suspect installation to a currently allowed catalog package. GridCraft
    and PDFCraft have verified stable MSI UpgradeCodes; other packages require an unambiguous
-   registration and exact WinGet name/source correlation to a catalog package ID.
+   registration and exact WinGet installed-product/source correlation to a catalog package ID.
    Catalog display labels do not have to match the registered application name.
-3. Resolves and downloads a machine-scope installer **before removing anything**.
+3. Resolves an exact version and verifies the machine-scope installer downloaded
+   by `Export-WinGetPackage` **before removing anything**.
    If this fails (unsupported scope, source/network/hash failure, etc.), the old
    installation is retained and the error is logged.
 4. Writes a durable repair intent to `Scope-Repairs.json`, then uninstalls the
-   exact registered product in its original scope. If WinGet cannot find the
-   correlated MSI/uninstall metadata, it uses `msiexec /x {validated-product-guid}
-   /qn /norestart`. It never executes arbitrary registry uninstall command lines.
-5. Checks that the old registration disappeared, reinstalls with machine scope,
-   and verifies the result. For the verified ArtCraft MSI profiles this includes checking
+   resolved WinGet object only if its installed metadata matches the suspect's
+   exact product and scope. If the match is ambiguous or missing, it leaves the
+   old installation in place. It never executes registry uninstall command lines.
+5. Checks that the old registration disappeared, reinstalls the verified version
+   with machine scope, and verifies the result. For the verified ArtCraft MSI profiles this includes checking
    `ArtCraft\GridCraft\gridcraft.exe` (or `ArtCraft\PdfCraft\pdfcraft.exe`) under the applicable Program Files directory.
    An already valid machine copy is kept when only a stray SYSTEM-user copy
-   needs removal.
+   needs removal. The repair outcome, result code and any restart requirement
+   are recorded in queue history.
 
 This is a real uninstall/reinstall, **not** a folder move. Application data is
 not copied into other users' profiles, and program directories are not manually
@@ -245,7 +279,8 @@ repairs are excluded from the installed snapshot and block the general upgrade
 pass so they are not silently treated as usable machine installations.
 
 Review `C:\ProgramData\__Softwarekatalog\Logs\service.log` for
-`SYSTEM-profile installation detected`, `repair completed`, or `repair failed`.
+`SYSTEM-profile installation detected` and `SYSTEM-profile repair` (with the
+package ID, state, and result code).
 Each pass also logs an inventory summary with suspect/package counts and failed
 MSI inspections. `Install/update completed successfully` refers to the catalog
 service deployment, **not** to an application repair. A `Cannot inspect MSI`
@@ -255,18 +290,53 @@ The native MSI bridge deliberately supplies a true NULL SID inside C#: passing
 PowerShell `$null` to a .NET string parameter would produce an empty string and
 break context-sensitive MSI lookup. Repair journals are also normalized across
 the different JSON-array pipeline behavior of Windows PowerShell 5.1 and PS7.
-Failed attempts retain their downloaded installer under
-`Scope-Repair-Download-<package-id>` for diagnosis/recovery; successful repairs
-remove that temporary download directory. No reboot is triggered; if an MSI
-requires one, restart the device before retrying. A repair can temporarily make
-the application unavailable, so pilot the deployment on a test device first.
+Temporary export directories are cleaned up after each attempt; the journal,
+not the downloaded file, is used to resume a failed repair. No reboot is
+triggered; if an MSI requires one, restart the device before retrying. A repair
+can temporarily make the application unavailable, so pilot the deployment on a
+test device first.
 
-To request an immediate retry, an administrator can start the existing SYSTEM
-task (do not run profile migration in an administrator's own user context):
+To start a worker pass, an administrator can start the existing SYSTEM task
+(do not run profile migration in an administrator's own user context). The
+worker still respects any active WinGet backoff:
 
 ```powershell
 Start-ScheduledTask -TaskName 'Softwarekatalog - Queue'
 ```
+
+### Acceptance on the affected Windows device
+
+1. Note whether native PowerShell 7.4 or newer is already installed machine-wide
+   and confirm that the effective required catalog still contains
+   `Mozilla.Firefox.de` and `7zip.7zip`. Record the SHA-256 of the deployed artifact
+   (`Get-FileHash -LiteralPath .\dist\setup.ps1 -Algorithm SHA256`); a local
+   rebuild with uncommitted changes can share the previous build's commit
+   marker. Record the time **before** running the rebuilt `dist/setup.ps1`
+   with `-Mode Install`: setup starts the registered queue task, and that run
+   may already perform the required installations. Use it as the first pass if
+   it ran; otherwise start the task shown above and wait for it to finish. Do
+   not substitute an elevated user shell for the task.
+2. Save the complete log section for that run from
+   `C:\ProgramData\__Softwarekatalog\Logs\service.log`, including the setup's
+   build marker, along with a copy of `Installed-Packages.json` from the catalog
+   root and the matching `Queue\Succeeded` or `Queue\Failed` records. Record
+   the queue task's principal and run time (`Get-ScheduledTask` and
+   `Get-ScheduledTaskInfo`). If the task had to install PowerShell, retain its
+   MSI log and verify that the task reused PowerShell in the second pass.
+   The log should show the SYSTEM source probe for
+   `Microsoft.WinGet.Client 1.12.440` and the status, installer code, extended
+   error and restart flag for every install attempted. If a package was already
+   installed, record it as such; this run does not establish an installer code
+   for that package. If the inventory failed, allow the worker's retry rather
+   than treating stale IDs as evidence.
+3. Run the same task again (after a reboot if requested) and save its log section
+   and snapshot separately. The snapshot's `GeneratedAt` must be from the new
+   run, `WingetRefreshed` must be `true`, and `InstalledPackageIds` must contain
+   both exact IDs. Confirm that the second run did not queue a required install
+   for either package.
+
+The old `0xC0000135` export failure does not identify a missing DLL or establish
+either install's result code.
 
 ## Tests
 
@@ -289,22 +359,19 @@ test the actual deployment bootstrap, real SYSTEM tasks, MSI migration and a
 real standard user's NTFS/registry permissions and application access. Releases
 are gated on successful CI for their exact commit, including manual releases.
 
-The deterministic integration fixture uses a controlled CLI adapter to isolate
+The deterministic integration fixture uses a controlled PowerShell module adapter to isolate
 upstream WinGet/network behavior; the MSI engine and OS security boundaries are
 real, and registry inventory is restricted to real registrations of the fixture's
-GUID. Production WinGet discovery prefers the native architecture and orders
-package versions numerically. CI does not certify arbitrary third-party installers, domain GPO delivery,
+GUID. CI does not certify arbitrary third-party installers, domain GPO delivery,
 or an interactive desktop GUI. See the coverage/limitations and safe invocation
 instructions in [docs/ci.md](docs/ci.md); do not run the destructive integration
 harness on a normal workstation.
 
 ## Notes
 
-- Requires Windows. WinGet packages additionally require Desktop App Installer
-  and `winget`; direct ArtCraft operations can continue if WinGet is unavailable.
+- Requires Windows. WinGet packages additionally require the local WinGet runtime
+  to work with the pinned module under SYSTEM; direct ArtCraft operations do not.
 - Catalog installs, uninstalls, exports, and automatic upgrades explicitly target
   the `winget` community source, so an unavailable Microsoft Store source does not block them.
 - SYSTEM scheduled tasks validate and execute requests; keep catalog policy restricted to trusted admins.
 - Package IDs and silent machine-scope support depend on upstream `winget` packages.
-- Automatic scope repair additionally requires a WinGet version supporting
-  `download --scope machine`; an unsupported command fails before uninstalling.

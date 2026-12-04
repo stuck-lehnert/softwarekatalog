@@ -21,7 +21,7 @@ does not request larger or paid custom runner sizes.
 | Generated clients | Same engine matrix | Generate and parse the request helper and GUI, including apostrophes in paths; correct BOMs; VBS invocation; PS5.1 compiles GUI C# helpers and constructs Windows Forms controls without opening a modal dialog |
 | Filesystem/provenance regression | Same seven engine/architecture lanes | Owner/DACL masks and first-operation preflight, bounded new request archives without original ACL changes, no privileged-owner archive replay, actual bounded PE parsing, Microsoft/AppX provenance rejection, architecture/version ranking only after authentication, installer/executable lease cleanup |
 | Native security integration | Server 2022/2025 x64 and native Windows 11 ARM64, actual SYSTEM | Real isolated hardlink/reparse targets with unchanged owner/DACL/bytes, source-name exchange and installer sharing violations, foreign-owner roots and explicit writable child state rejected before recovery; official Microsoft native WinGet bundle, real production Authenticode/root/PE/AppX verification without executing or registering the downloaded candidate. See [security model and upgrade behavior](filesystem-security.md) |
-| Scope regression | Same engine matrix | Detection, identity correlation, MSI switch profiles, guarded uninstall/reinstall, recovery journal, PS5.1 JSON behavior, false-success rejection, snapshot filtering, upgrade ordering, native-before-emulated WinGet selection and numerical package-version ordering, the native NULL-SID bridge contract and a real read-only MSI lookup of a random unknown product (must return UNKNOWN_PRODUCT, not INVALID_PARAMETER) |
+| Scope regression | Same engine matrix | Detection, identity correlation, MSI switch profiles, guarded uninstall/reinstall, recovery journal, PS5.1 JSON behavior, false-success rejection, snapshot filtering, per-package upgrade arguments, the native NULL-SID bridge contract and a real read-only MSI lookup of a random unknown product (must return UNKNOWN_PRODUCT, not INVALID_PARAMETER) |
 | SYSTEM integration | Server 2022/2025 x64 and Windows 11 ARM64, native PS5.1 and actual SYSTEM scheduled tasks | Deploy the real built bootstrap, compare the installed payload byte-for-byte, inspect task principals/settings and generated files/shortcuts; matching x64/ARM64 MSI with per-user defaults in SYSTEM AppData, inspecting its actual ARP scope; native cache/component lookups; migrate to Program Files and remove the old executable; second-pass idempotence; actual queued uninstall/reinstall; required-software restoration |
 | Standard-user integration | New local non-admin token on the same disposable VM | Create requests using the generated helper; spoofed requester metadata cannot replace the real NTFS owner; tampering with privileged script/queue/journal/another owner's request and HKLM policy is denied; unapproved/oversized/array-root/required-uninstall requests are quarantined; the machine MSI executable and shared shortcut are accessible |
 | Server administrator integration | Separate real local administrator account, filtered credential process and elevated Highest scheduled task | Native account/group lookup, filtered-token rejection on Server, elevated individual SID and enabled Administrators token, private admin input and real MSI install; standard-user create/move/hardlink rejection at the private input, administrator-owned public-file attack rejection, spoofed metadata and legacy queue/CLI denial; Windows 11 ARM64 retains standard-user installs |
@@ -71,15 +71,13 @@ when these required hosted lanes actually finish successfully. ARM32 and x64
 application emulation on ARM64 are not substitutes for those lanes and are not
 claimed as tested by them.
 
-The production architecture audit also removed an architecture-blind WinGet
-fallback: `Get-NativeWindowsArchitecture` identifies the host through
-`IsWow64Process2` (with an older-Windows compatibility fallback), WindowsApps
-discovery uses native `ProgramW6432` where available, and `Select-WingetPath`
-prefers native ARM64/x64 packages before compatible emulated alternatives while
-sorting package versions numerically. Scope regressions cover that selection
-logic. This is not a claim that Microsoft's actual ARM64 WinGet distribution or
-every vendor's ARM64 installer was exercised: the integration CLI boundary is
-still the restricted MSI fixture adapter described below.
+The direct ArtCraft provider uses `Get-NativeWindowsArchitecture` to select
+its MSI (`IsWow64Process2`, with an older-Windows compatibility fallback).
+The SYSTEM WinGet worker delegates installer selection to the pinned
+`Microsoft.WinGet.Client` module. Legacy CLI architecture and provenance checks
+remain in the standalone trust suite, outside the worker. The SYSTEM integration
+scenarios use the module boundary adapter described below; they do not exercise
+Microsoft's actual WinGet distribution or third-party installer selection.
 
 ## Integration fixture and safety
 
@@ -116,13 +114,14 @@ in machine ARP despite its SYSTEM AppData payload. The test deliberately follows
 the observed registration scope; install path alone is not a scope assertion.
 Both registry scopes remain covered by the deterministic scope regressions.
 
-`FixtureWinget.cs` is a deliberately restricted **CLI boundary adapter**, not a
-claim that Microsoft's WinGet has been tested. It discovers real MSI
-registrations, logs arguments and delegates install/uninstall to real
-`msiexec.exe`. It accepts only the test package. MSI APIs, installer execution,
+`Import-WinGetClientFixture.ps1` provides a test-only **module boundary adapter**,
+not a claim that Microsoft's WinGet has been tested. It calls the restricted
+`FixtureWinget.cs` helper, which discovers real MSI registrations, logs calls
+and delegates install/uninstall to real `msiexec.exe`. It accepts only the test
+package. MSI APIs, installer execution,
 HKLM/HKCU, SYSTEM identity, standard-user token, NTFS permissions, source code,
 policy/queue/worker logic and deployed payload are not mocked in this layer.
-CLI discovery and asynchronous worker startup are replaced; processing is then
+Module provisioning and asynchronous worker startup are replaced; processing is then
 driven synchronously through the real worker loop. Additionally, the integration
 inventory wrapper calls the **unmodified production registry reader** (including
 its `IncludeUnnamed` option) and filters its real results to the fixture's unique
@@ -200,8 +199,10 @@ a reviewed dependency change.
 ## What remains outside the guarantee
 
 - Actual WinGet source availability, installer selection, source/authentication
-  behavior and all current/future third-party packages. Unit tests validate the
-  expected CLI arguments; the deterministic adapter is not live WinGet.
+  behavior and all current/future third-party packages. Tests validate the
+  expected cmdlet arguments; the deterministic adapter is not live WinGet. Use
+  the [target-device acceptance test](../README.md#acceptance-on-the-affected-windows-device)
+  to verify the pinned module under the real SYSTEM task.
 - Interactive GUI clicking/rendering, shell sessions, reboot/power-loss rollback,
   and OS upgrades. GUI syntax/helper/control tests are not desktop UI automation.
 - Windows releases/images beyond the tested Server 2022/2025 x64 and Windows

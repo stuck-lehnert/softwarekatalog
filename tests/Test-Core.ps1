@@ -109,6 +109,7 @@ function Test([string]$Name, [scriptblock]$Body) {
     $script:ProcessedRequestsDir = Join-Path $script:BaseDir 'Processed'
     $script:FailedRequestsDir = Join-Path $script:BaseDir 'Failed'
     $script:InstalledPackagesPath = Join-Path $script:BaseDir 'Installed-Packages.json'
+    $script:WingetRetryPath = Join-Path $script:BaseDir 'WinGet-Retry.json'
     $script:LogDir = Join-Path $script:BaseDir 'Logs'
     $script:LogFile = Join-Path $script:LogDir 'service.log'
     $script:PolicyRoot = Join-Path $script:BaseDir 'Policy'
@@ -218,14 +219,14 @@ try {
         Assert-Equal $result.Item.RequestedBy 'alice'
         Assert-Equal $result.Item.RequestedBySid 'sid'
     }
-    Test 'Required queueing uses actual installed snapshot and remains idempotent' {
+    Test 'Required WinGet queueing uses only fresh IDs and remains idempotent' {
         $script:requiredValues = [ordered]@{ app = '1'; other = '1'; missing = '1' }
-        Write-JsonFileAtomic -Path $script:InstalledPackagesPath -Value ([pscustomobject]@{ InstalledPackageIds = @(' vendor.APP ', 'VENDOR.APP', '') })
+        Write-JsonFileAtomic -Path $script:InstalledPackagesPath -Value ([pscustomobject]@{ InstalledPackageIds = @(' vendor.OTHER ', 'VENDOR.OTHER', '') })
         $installed = Get-InstalledPackageIdSet
         Assert-Equal $installed.Count 1
-        Assert ($installed.Contains('Vendor.App'))
-        Assert-Equal (Ensure-RequiredSoftwareQueued) 1
-        Assert-Equal (Ensure-RequiredSoftwareQueued) 0
+        Assert ($installed.Contains('Vendor.Other'))
+        Assert-Equal (Ensure-RequiredSoftwareQueued -WingetPackageIds @('Vendor.App')) 1
+        Assert-Equal (Ensure-RequiredSoftwareQueued -WingetPackageIds @('Vendor.App')) 0
         $items = @(Get-QueueItemsInDirectory $script:QueuePendingDir)
         Assert-Equal $items.Count 1
         Assert-Equal $items[0].Alias 'other'
@@ -235,6 +236,63 @@ try {
         $script:policyDwords.EnforceRequired = 0
         Remove-Item -LiteralPath (Get-QueueItemPath $script:QueuePendingDir $items[0].Id)
         Assert-Equal (Ensure-RequiredSoftwareQueued) 0
+    }
+    Test 'An empty WinGet inventory enforces required software; a failed inventory does not' {
+        $script:requiredValues = [ordered]@{ app = '1' }
+        Write-JsonFileAtomic -Path $script:InstalledPackagesPath -Value ([pscustomobject]@{ InstalledPackageIds = @('Vendor.App') })
+        Assert-Equal (Ensure-RequiredSoftwareQueued -WingetPackageIds $null) 0
+        Assert-Equal (Ensure-RequiredSoftwareQueued -WingetPackageIds @()) 1
+    }
+    Test 'An inventory outage defers WinGet without blocking ArtCraft and retries only after backoff' {
+        $WingetMutexName = 'CoreTests-WinGet-Queue'
+        $WingetRetryMinutes = 5
+        $script:requiredValues = [ordered]@{ app = '1'; other = '1' }
+        $script:inventoryCalls = 0
+        $script:inventoryUnavailable = $true
+
+        function Ensure-WingetAvailable {}
+        function Get-WingetInstalledPackages {
+            $script:inventoryCalls++
+            if ($script:inventoryUnavailable) { throw 'Simulated WinGet inventory outage' }
+        }
+        function Invoke-SystemProfileRepairs { param($InstalledPackages) }
+        function Update-WingetPackagesSnapshot { 'Vendor.App'; 'Vendor.Other' }
+        function Initialize-ArtCraftProvider { 0 }
+        function Invoke-ArtCraftLegacyRepairMigration {}
+        function Invoke-ArtCraftUpdates { 0 }
+        function Get-ArtCraftOwnership {}
+        function Invoke-WingetInstall { throw 'Fresh inventory should recognize the installed package' }
+
+        Write-JsonFileAtomic $script:InstalledPackagesPath ([pscustomobject]@{
+            InstalledPackageIds = @('Vendor.App'); WingetRefreshed = $true
+        })
+        $wingetItem = (Add-SoftwareRequestToQueue Install app).Item
+        $artCraftItem = (Add-QueueItem -Item (New-QueueItem -Action UpgradeArtCraft -Source System)).Item
+
+        Invoke-ProcessQueueMode
+        Assert-Equal $script:inventoryCalls 1
+        $snapshot = Read-Json $script:InstalledPackagesPath
+        Assert (-not $snapshot.WingetRefreshed)
+        Assert-Equal ($snapshot.InstalledPackageIds -join ',') 'Vendor.App'
+        Assert-Equal (Get-JsonCount $script:QueuePendingDir) 1 'Required software was queued from stale data'
+        Assert (Test-Path -LiteralPath (Get-QueueItemPath $script:QueuePendingDir $wingetItem.Id))
+        Assert (Test-Path -LiteralPath (Get-QueueItemPath $script:QueueSucceededDir $artCraftItem.Id))
+
+        $script:inventoryUnavailable = $false
+        Assert ((Get-WingetRetryTime) -gt [DateTimeOffset]::UtcNow)
+        Invoke-ProcessQueueMode
+        Assert-Equal $script:inventoryCalls 1
+        Assert-Equal (Get-JsonCount $script:QueuePendingDir) 1
+
+        Write-TrustedText -Path $script:WingetRetryPath -Value '{"NotBeforeUtc":"2000-01-01T00:00:00+00:00"}'
+        Invoke-ProcessQueueMode
+        Assert-Equal $script:inventoryCalls 2
+        Assert (-not (Test-Path -LiteralPath $script:WingetRetryPath))
+        $snapshot = Read-Json $script:InstalledPackagesPath
+        Assert $snapshot.WingetRefreshed
+        Assert-Equal ($snapshot.InstalledPackageIds -join ',') 'Vendor.App,Vendor.Other'
+        Assert-Equal (Get-JsonCount $script:QueuePendingDir) 0
+        Assert (Test-Path -LiteralPath (Get-QueueItemPath $script:QueueSucceededDir $wingetItem.Id))
     }
     Test 'Installed snapshot reader tolerates absent, empty and corrupt JSON without inventing IDs' {
         Assert-Equal (Get-InstalledPackageIdSet).Count 0
@@ -683,16 +741,13 @@ try {
             Assert-Equal $script:workerStarts 0
         }
     }
-    Test 'Required uninstall request fails while required policy independently adds exactly one install' {
+    Test 'Required uninstall fails and the request poller leaves enforcement to the inventory worker' {
         $script:requiredValues.app = '1'
         [void](Write-TestRequest 'required.json' '{"Command":"Uninstall","AppAlias":"app"}')
         Invoke-ProcessRequestsMode
         Assert-Equal (Get-JsonCount $script:FailedRequestsDir) 1
-        $items = @(Get-QueueItemsInDirectory $script:QueuePendingDir)
-        Assert-Equal $items.Count 1
-        Assert-Equal $items[0].Action 'Install'
-        Assert-Equal $items[0].Source 'Required'
-        Assert-Equal $script:workerStarts 1
+        Assert-Equal (Get-JsonCount $script:QueuePendingDir) 0
+        Assert-Equal $script:workerStarts 0
     }
     Test 'Request archival collision preserves both documents and protects error sidecar too' {
         Ensure-Directory $script:FailedRequestsDir
@@ -738,7 +793,7 @@ try {
         $item = (Add-SoftwareRequestToQueue Install app).Item
         [void]$script:catalogValues.Remove('app')
         $running = Get-NextQueuedItem
-        Invoke-QueuedItem $running -WingetPath 'must-not-run-winget'
+        Invoke-QueuedItem $running
         $failed = Read-QueueItemFile (Get-QueueItemPath $script:QueueFailedDir $item.Id)
         Assert-Equal $failed.State 'Failed'
         Assert-Equal $failed.ExitCode 1
@@ -747,7 +802,7 @@ try {
     Test 'A queued uninstall cannot bypass a newly enabled Required policy at execution time' {
         $item = (Add-SoftwareRequestToQueue Uninstall app).Item
         $script:requiredValues.app = '1'
-        Invoke-QueuedItem (Get-NextQueuedItem) -WingetPath 'must-not-run-winget'
+        Invoke-QueuedItem (Get-NextQueuedItem)
         $failed = Read-QueueItemFile (Get-QueueItemPath $script:QueueFailedDir $item.Id)
         Assert-Equal $failed.State 'Failed'
         Assert-Equal $failed.ExitCode 1
@@ -756,7 +811,7 @@ try {
     Test 'Already-installed queued package is completed from the real snapshot without invoking winget' {
         $item = (Add-SoftwareRequestToQueue Install app).Item
         Write-JsonFileAtomic $script:InstalledPackagesPath ([pscustomobject]@{ InstalledPackageIds = @('vendor.app') })
-        Invoke-QueuedItem (Get-NextQueuedItem) -WingetPath 'must-not-run-winget'
+        Invoke-QueuedItem (Get-NextQueuedItem) -WingetPackageIds @('vendor.app')
         $completed = Read-QueueItemFile (Get-QueueItemPath $script:QueueSucceededDir $item.Id)
         Assert-Equal $completed.State 'Succeeded'
         Assert-Equal $completed.ExitCode 0

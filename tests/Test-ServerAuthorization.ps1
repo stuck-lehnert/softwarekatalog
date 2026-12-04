@@ -33,6 +33,7 @@ function Test([string]$Name, [scriptblock]$Body) {
     foreach ($path in @($RequestsDir, (Get-AdminRequestsDirectory))) { Ensure-Directory $path }
     $script:server = $true; $script:serverFailure = $false
     $script:QueueStateMutexName = 'authorization-test-mutex'
+    $script:WingetRetryPath = Join-Path $BaseDir 'WinGet-Retry.json'
     $script:allowInstalls = $true; $script:required = $false
     $script:accountAdmin = $false; $script:elevated = $false
     $script:ownerSid = 'S-1-5-21-1-2-3-1001'; $script:ownerSafe = $true
@@ -73,12 +74,17 @@ function Get-InstalledPackageIdSet {
     $set = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     if ($script:installed) { [void]$set.Add('Vendor.App') }; return ,$set
 }
-function Invoke-WingetInstall { param($WingetPath, $PackageId, $QueueItemId); $script:dispatches++; return 0 }
-function Invoke-WingetUninstall { param($WingetPath, $PackageId, $QueueItemId); $script:dispatches++; return 0 }
+function Invoke-WingetInstall { param($PackageId, $QueueItemId); $script:dispatches++; return 0 }
+function Assert-WingetMachineInstallation { param($PackageId, $ExitCode) }
+function Invoke-WingetUninstall { param($PackageId, $QueueItemId); $script:dispatches++; return 0 }
 function Invoke-ArtCraftUpdates { return 0 }
-function Invoke-WingetUpgradeAll { param($WingetPath, $QueueItemId); $script:dispatches++; return 0 }
-function Update-InstalledPackagesSnapshot { param($WingetPath, $QueueItemId) }
-function Ensure-RequiredSoftwareQueued { param($TimeoutSeconds); return 0 }
+function Invoke-WingetUpgradeAll {
+    param($QueueItemId, $MachinePackageIds)
+    $script:dispatches++
+    [pscustomobject]@{ ExitCode = 0; RebootRequired = $false }
+}
+function Update-InstalledPackagesSnapshot { param($WingetPackageIds) }
+function Ensure-RequiredSoftwareQueued { param($TimeoutSeconds, $WingetPackageIds); return 0 }
 function Start-QueueWorkerIfAvailable { return $true }
 function Write-Log { param($Message, $Level) }
 . (Join-Path $PSScriptRoot 'helpers/PortableFileSystem.ps1')
@@ -190,7 +196,7 @@ try {
         $item = New-TestQueueItem; $item.Source = 'Required'
         Invoke-QueuedItem $item winget
         $item.Action = 'UpgradeAll'; Invoke-QueuedItem $item winget
-        Assert ($completed.Count -eq 2 -and $dispatches -eq 1)
+        Assert ($completed.Count -eq 2 -and $dispatches -eq 2)
     }
     Test 'Ordinary uninstalls remain allowed while required uninstalls stay protected' {
         $item = New-TestQueueItem; $item.Action = 'Uninstall'

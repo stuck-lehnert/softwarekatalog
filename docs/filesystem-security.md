@@ -59,6 +59,18 @@ The setup deliberately does not automate promotion of questionable old data.
 
 ## WinGet provenance
 
+The SYSTEM worker no longer selects or executes a WinGet CLI binary. It imports
+the pinned `Microsoft.WinGet.Client` module by its absolute manifest path in the
+machine-wide Windows PowerShell module directory after checking path trust.
+Automatic provisioning uses the pinned version from the HTTPS PowerShell Gallery
+endpoint. Package calls are bound to that module and the `winget` source; scope
+repair relies on WinGet's export hash verification before removing a registration.
+
+### Legacy CLI trust checks
+
+The following checks remain in the standalone trust regression suite, not in
+the SYSTEM worker's execution path.
+
 PATH and AppX discovery supply candidates, not authority. Before ranking by
 architecture and numeric version, the selector checks:
 

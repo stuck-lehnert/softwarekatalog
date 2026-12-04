@@ -6,7 +6,7 @@ Use as:
 - Scheduled task target (Mode = ProcessRequests / UpgradeAll / ApplyPolicy / ProcessQueue / ProcessRequest)
 
 Behavior:
-User -> GUI / request helper -> request drop dir -> SYSTEM request worker -> winget install --scope machine
+User -> GUI / request helper -> request drop dir -> SYSTEM queue worker -> WinGet PowerShell module
 
 Created paths:
 C:\ProgramData\__Softwarekatalog\
@@ -69,11 +69,14 @@ $RequestTaskName        = 'Softwarekatalog - Requests'
 $QueueTaskName          = 'Softwarekatalog - Queue'
 $UpgradeTaskName        = 'Softwarekatalog - Winget Upgrade'
 $WingetSourceName       = 'winget'
+$WingetClientVersion    = '1.12.440'
+$PowerShellMinimumVersion = [version]'7.4'
+$WingetRetryMinutes     = 5
+$WingetRetryPath        = Join-Path $BaseDir 'WinGet-Retry.json'
 $WingetMutexName        = 'Global\Softwarekatalog-Winget'
 $QueueStateMutexName    = 'Global\Softwarekatalog-QueueState'
 $PowerShellExe          = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $WScriptExe             = Join-Path $env:SystemRoot 'System32\wscript.exe'
-$AppInstallerFamilyName = 'Microsoft.DesktopAppInstaller_8wekyb3d8bbwe'
 $CommonDesktopDir       = [Environment]::GetFolderPath('CommonDesktopDirectory')
 $CommonProgramsDir      = [Environment]::GetFolderPath('CommonPrograms')
 $DesktopShortcutPath    = Join-Path $CommonDesktopDir "$CatalogDisplayName.lnk"
@@ -1073,7 +1076,7 @@ function Migrate-LegacyQueueState {
 
 function New-QueueItem {
     param(
-        [Parameter(Mandatory)][ValidateSet('Install','Uninstall','UpgradeAll')][string]$Action,
+        [Parameter(Mandatory)][ValidateSet('Install','Uninstall','UpgradeAll','UpgradeArtCraft','Repair')][string]$Action,
         [string]$Alias,
         [string]$PackageId,
         [string]$DisplayName,
@@ -1104,88 +1107,6 @@ function New-QueueItem {
         FinishedAt = $null
         ExitCode = $null
         Message = $null
-    }
-}
-
-function Get-ProgressPercentFromLine {
-    param([string]$Line)
-
-    if ([string]::IsNullOrWhiteSpace($Line)) { return $null }
-
-    $match = [regex]::Match($Line, '(?<!\d)(100|[1-9]?\d)(?:[\.,]\d+)?\s*%')
-    if ($match.Success) {
-        $value = [int]$match.Groups[1].Value
-        if ($value -lt 0) { return 0 }
-        if ($value -gt 100) { return 100 }
-        return $value
-    }
-
-    $transferMatch = [regex]::Match(
-        $Line,
-        '(?<current>\d+(?:[\.,]\d+)?)\s*(?<currentUnit>TB|GB|MB|KB|B)\s*/\s*(?<total>\d+(?:[\.,]\d+)?)\s*(?<totalUnit>TB|GB|MB|KB|B)',
-        [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
-    )
-    if (-not $transferMatch.Success) { return $null }
-
-    try {
-        $culture = [System.Globalization.CultureInfo]::InvariantCulture
-        $current = [double]::Parse($transferMatch.Groups['current'].Value.Replace(',', '.'), $culture)
-        $total = [double]::Parse($transferMatch.Groups['total'].Value.Replace(',', '.'), $culture)
-
-        switch ($transferMatch.Groups['currentUnit'].Value.ToUpperInvariant()) {
-            'TB' { $current *= 1099511627776 }
-            'GB' { $current *= 1073741824 }
-            'MB' { $current *= 1048576 }
-            'KB' { $current *= 1024 }
-        }
-        switch ($transferMatch.Groups['totalUnit'].Value.ToUpperInvariant()) {
-            'TB' { $total *= 1099511627776 }
-            'GB' { $total *= 1073741824 }
-            'MB' { $total *= 1048576 }
-            'KB' { $total *= 1024 }
-        }
-
-        if ($total -le 0) { return $null }
-        $value = [int][Math]::Round(($current / $total) * 100)
-        if ($value -lt 0) { return 0 }
-        if ($value -gt 100) { return 100 }
-        return $value
-    }
-    catch {
-        return $null
-    }
-}
-
-function ConvertTo-WingetOutputLine {
-    param([string]$Line)
-
-    if ([string]::IsNullOrWhiteSpace($Line)) { return $null }
-
-    $text = [regex]::Replace($Line, '\x1B\[[0-?]*[ -/]*[@-~]', '').Trim()
-    if ([string]::IsNullOrWhiteSpace($text)) { return $null }
-
-    $transferMatch = [regex]::Match(
-        $text,
-        '\d+(?:[\.,]\d+)?\s*(?:TB|GB|MB|KB|B)\s*/\s*\d+(?:[\.,]\d+)?\s*(?:TB|GB|MB|KB|B)',
-        [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
-    )
-    if ($transferMatch.Success) {
-        return $transferMatch.Value
-    }
-
-    # Older winget versions emit spinner and block-bar frames even when stdout is
-    # redirected. Ignore lines that contain no useful ASCII text; this also drops
-    # progress glyphs decoded through an OEM code page (for example, "Ôûê").
-    if ($text -notmatch '[A-Za-z0-9]') { return $null }
-    return $text
-}
-
-function Set-WingetOutputEncoding {
-    try {
-        [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
-    }
-    catch {
-        # Some non-interactive hosts do not expose a mutable console encoding.
     }
 }
 
@@ -1321,13 +1242,13 @@ function Add-SoftwareRequestToQueue {
 }
 
 function Ensure-RequiredSoftwareQueued {
-    param([int]$TimeoutSeconds = 30)
+    param([int]$TimeoutSeconds = 30, [AllowNull()][string[]]$WingetPackageIds)
 
     $addedCount = 0
     if (-not (Test-SoftwareCatalogPolicyEnabled)) { return 0 }
     if (-not (Test-RequiredEnforcementEnabled)) { return 0 }
 
-    $installedSet = Get-InstalledPackageIdSet
+    $installedArtCraftIds = Get-InstalledPackageIdSet
     foreach ($alias in @(Get-RequiredAliases)) {
         $app = Get-AppCatalogObjectByAlias -Alias $alias
         if (-not $app) {
@@ -1335,8 +1256,12 @@ function Ensure-RequiredSoftwareQueued {
             continue
         }
 
-        if ($installedSet.Contains([string]$app.PackageId)) {
-            continue
+        if (Test-ArtCraftManagedPackage -PackageId $app.PackageId) {
+            if ($installedArtCraftIds.Contains([string]$app.PackageId)) { continue }
+        }
+        else {
+            # Null is an unavailable inventory, not an empty machine.
+            if ($null -eq $WingetPackageIds -or $app.PackageId -in $WingetPackageIds) { continue }
         }
 
         $result = Add-SoftwareRequestToQueue -Action Install -Alias $alias -RequestedBy 'Policy' -RequestedBySid 'Policy' -Source Required -TimeoutSeconds $TimeoutSeconds
@@ -1492,7 +1417,181 @@ function Start-QueueWorkerIfAvailable {
     return (Start-QueueWorker)
 }
 
+function Get-MachinePowerShell7Path {
+    $programFiles = if ($env:ProgramW6432) { $env:ProgramW6432 } else { $env:ProgramFiles }
+    Join-Path $programFiles 'PowerShell\7\pwsh.exe'
+}
+
+function Start-QueuePowerShell7Process {
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Arguments)
+
+    $startArguments = "-NoLogo -NoProfile -NonInteractive $Arguments"
+    $child = Start-Process -FilePath $Path -ArgumentList $startArguments -WindowStyle Hidden -Wait -PassThru
+    try { return $child.ExitCode }
+    finally { $child.Dispose() }
+}
+
+function Test-MachinePowerShell7 {
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][ValidateSet('x64','arm64','x86')][string]$Architecture)
+
+    if (-not (Test-Path -LiteralPath $Path)) { return $false }
+    Assert-TrustedFileSystemPath -Path $Path
+
+    # Check the actual host, not just its filename or a registry version. In
+    # particular, do not use an emulated x64 host on ARM64 for WinGet.
+    $probe = '-Command "if ($PSVersionTable.PSEdition -eq ''Core'' -and $PSVersionTable.PSVersion -ge [version]''{0}'' -and [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString() -ieq ''{1}'') {{ exit 0 }} else {{ exit 1 }}"'
+    $exitCode = Start-QueuePowerShell7Process -Path $Path -Arguments ($probe -f $PowerShellMinimumVersion, $Architecture)
+    return ($null -ne $exitCode -and $exitCode -eq 0)
+}
+
+function Get-PowerShell7Installer {
+    param([Parameter(Mandatory)][ValidateSet('x64','arm64','x86')][string]$Architecture)
+
+    # Microsoft PowerShell LTS release; update all pinned digests with the tag.
+    # https://github.com/PowerShell/PowerShell/releases/tag/v7.6.10
+    $version = '7.6.10'
+    $sha256 = @{
+        x64   = '7d8daea48b450d4d62fcd1ac4d6faa7ac2db5e11aba5061ee81b7496adca8c07'
+        arm64 = '732af00c51162ecb6826ba630f19bf6536c3ce7c3b740160660ddcfb51606780'
+        x86   = '11effd627102455791c22bc06528633c775803f91fea295f96fa6386e7e881a6'
+    }
+    $name = "PowerShell-$version-win-$Architecture.msi"
+
+    [pscustomobject]@{
+        Name = $name
+        Version = $version
+        Uri = "https://github.com/PowerShell/PowerShell/releases/download/v$version/$name"
+        Sha256 = $sha256[$Architecture]
+    }
+}
+
+function Save-PowerShell7Installer {
+    param([Parameter(Mandatory)][uri]$Uri, [Parameter(Mandatory)][string]$Path)
+
+    $ProgressPreference = 'SilentlyContinue'
+    $previousProtocols = [Net.ServicePointManager]::SecurityProtocol
+    try {
+        if ($previousProtocols -ne [Net.SecurityProtocolType]::SystemDefault) {
+            [Net.ServicePointManager]::SecurityProtocol = $previousProtocols -bor [Net.SecurityProtocolType]::Tls12
+        }
+        Invoke-WebRequest -Uri $Uri -OutFile $Path -UseBasicParsing -MaximumRedirection 5 -TimeoutSec 300
+    }
+    finally { [Net.ServicePointManager]::SecurityProtocol = $previousProtocols }
+}
+
+function Assert-PowerShell7Installer {
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][System.IO.Stream]$Stream, [Parameter(Mandatory)][string]$Sha256)
+
+    if ((Get-FileHash -InputStream $Stream -Algorithm SHA256).Hash -ine $Sha256) {
+        throw 'PowerShell MSI SHA-256 does not match the pinned release asset.'
+    }
+
+    $signature = Get-AuthenticodeSignature -LiteralPath $Path
+    if ($signature.Status -ne 'Valid' -or -not $signature.SignerCertificate -or
+        $signature.SignerCertificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) -cne 'Microsoft Corporation') {
+        throw 'PowerShell MSI does not have a valid Microsoft Authenticode signature.'
+    }
+}
+
+function Invoke-PowerShell7Msi {
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$LogPath)
+
+    $exe = Join-Path $env:SystemRoot 'System32\msiexec.exe'
+    $nativeExe = Join-Path $env:SystemRoot 'Sysnative\msiexec.exe'
+    if ([IntPtr]::Size -eq 4 -and (Test-Path -LiteralPath $nativeExe)) { $exe = $nativeExe }
+
+    $arguments = '/i "{0}" ALLUSERS=1 ADD_PATH=0 /qn /norestart /L*v "{1}"' -f $Path, $LogPath
+    $process = Start-Process -FilePath $exe -ArgumentList $arguments -WindowStyle Hidden -Wait -PassThru
+    try { return $process.ExitCode }
+    finally { $process.Dispose() }
+}
+
+function Install-MachinePowerShell7 {
+    param([Parameter(Mandatory)][string]$Architecture)
+
+    if (-not (Test-RunningAsLocalSystem)) { throw 'PowerShell 7 bootstrap must run as LocalSystem.' }
+
+    $installer = Get-PowerShell7Installer -Architecture $Architecture
+    $attempt = [guid]::NewGuid().ToString('N')
+    $staging = Join-Path $BaseDir "PowerShell7-$attempt"
+    $logPath = Join-Path $LogDir "PowerShell7-$attempt.log"
+    $path = Join-Path $staging $installer.Name
+    New-TrustedDirectory -Path $staging
+
+    try {
+        Write-Log "Provisioning PowerShell $($installer.Version) ($Architecture) machine-wide as SYSTEM."
+        Save-PowerShell7Installer -Uri $installer.Uri -Path $path
+
+        # Deny writes/removal of the verified bytes until Windows Installer
+        # finishes with the file. The staging directory is administrator-owned.
+        $stream = Open-TrustedFileRead -Path $path
+        try {
+            Assert-PowerShell7Installer -Path $path -Stream $stream -Sha256 $installer.Sha256
+            $code = Invoke-PowerShell7Msi -Path $path -LogPath $logPath
+        }
+        finally { $stream.Dispose() }
+
+        if ($null -eq $code) { throw "PowerShell MSI exit code is unavailable; see '$logPath'." }
+        if ($code -notin @(0, 3010)) { throw "PowerShell MSI exited with code $code; see '$logPath'." }
+
+        $restartRequired = $code -eq 3010
+        Write-Log "PowerShell MSI exit code: $code; restart required: $restartRequired; installer log: '$logPath'."
+    }
+    finally {
+        try { Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction Stop }
+        catch { Write-Log "Could not remove PowerShell MSI staging directory '$staging': $($_.Exception.Message)" 'WARN' }
+    }
+}
+
+function Invoke-QueueWithMachinePowerShell7 {
+    # Keep the existing task entry point so a missing runtime cannot prevent
+    # task startup. Install-Service starts this task after deploying the worker.
+    if (-not (Test-RunningAsLocalSystem)) { return $false }
+
+    Initialize-ServiceStorage
+    $pwsh = Get-MachinePowerShell7Path
+    try {
+        $architecture = Get-NativeWindowsArchitecture
+        if (-not (Test-MachinePowerShell7 -Path $pwsh -Architecture $architecture)) {
+            $ready = Invoke-WithWingetLock -ScriptBlock {
+                # Another worker may have installed the MSI while we waited.
+                if (Test-MachinePowerShell7 -Path $pwsh -Architecture $architecture) { return $true }
+
+                $retry = Get-WingetRetryTime
+                if ($retry -and $retry -gt [DateTimeOffset]::UtcNow) { return $false }
+
+                try {
+                    Install-MachinePowerShell7 -Architecture $architecture
+                    if (-not (Test-MachinePowerShell7 -Path $pwsh -Architecture $architecture)) {
+                        throw 'Installed PowerShell 7 is not usable in the SYSTEM task yet; see the MSI result and restart flag.'
+                    }
+                    return $true
+                }
+                catch {
+                    Write-Log "PowerShell 7 bootstrap failed: $($_.Exception.Message)" 'WARN'
+                    Set-WingetRetryTime
+                    return $false
+                }
+            }
+            if (-not $ready) { return $false }
+        }
+
+        $workerScript = Get-WorkerScriptPath
+        Assert-TrustedFileSystemPath -Path $workerScript
+        $arguments = '-ExecutionPolicy Bypass -File {0} -Mode ProcessQueue' -f (ConvertTo-ProcessArgument $workerScript)
+        $exitCode = Start-QueuePowerShell7Process -Path $pwsh -Arguments $arguments
+    }
+    catch {
+        Write-Log "Could not use machine PowerShell 7 for the queue worker: $($_.Exception.Message)" 'WARN'
+        return $false
+    }
+
+    if ($null -eq $exitCode -or $exitCode -ne 0) { throw "PowerShell 7 queue worker failed (exit code: '$exitCode')." }
+    return $true
+}
+
 function Get-NativeWindowsArchitecture {
+    # Select native MSI assets for PowerShell and ArtCraft, even under WOW64.
     try {
         if (-not ('Softwarekatalog.NativeArchitecture' -as [type])) {
             Add-Type -TypeDefinition @'
@@ -1519,123 +1618,125 @@ namespace Softwarekatalog {
         }
     }
     catch { }
-    # Compatibility fallback for older Windows. W6432 describes the host OS,
-    # unlike PROCESSOR_ARCHITECTURE in an emulated x86/x64 process on ARM64.
+
+    # Compatibility fallback for older Windows.
     $architecture = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
     if ($architecture) { return $architecture.ToLowerInvariant().Replace('amd64', 'x64') }
 }
 
-function Select-WingetPath {
-    param([object[]]$Candidates, [string]$NativeArchitecture)
-
-    $lease = Select-TrustedWinGetCandidate -Candidates $Candidates -NativeArchitecture $NativeArchitecture
-    if ($null -eq $lease) { return $null }
-
-    $leaseVariable = Get-Variable -Name TrustedWinGetLeases -Scope Script -ErrorAction SilentlyContinue
-    if ($null -eq $leaseVariable) {
-        $script:TrustedWinGetLeases = New-Object 'Collections.Generic.List[IDisposable]'
-    }
-    $script:TrustedWinGetLeases.Add($lease)
-    return $lease.Path
-}
-
-function Close-TrustedWinGetLeases {
-    $leaseVariable = Get-Variable -Name TrustedWinGetLeases -Scope Script -ErrorAction SilentlyContinue
-    if ($null -eq $leaseVariable) { return }
-
-    foreach ($lease in $script:TrustedWinGetLeases) { $lease.Dispose() }
-    $script:TrustedWinGetLeases.Clear()
-}
-
-function Get-WingetPath {
-    $candidates = @()
-
-    try {
-        $cmd = Get-Command winget.exe -ErrorAction Stop
-        if ($cmd -and $cmd.Source) {
-            $candidates += $cmd.Source
-        }
-    }
-    catch {
-    }
-
-    try {
-        $packages = Get-AppxPackage -AllUsers -Name Microsoft.DesktopAppInstaller -ErrorAction Stop |
-            Where-Object { $_.InstallLocation } |
-            Sort-Object Version -Descending
-
-        foreach ($package in $packages) {
-            $candidate = Join-Path $package.InstallLocation 'winget.exe'
-            if (Test-Path -LiteralPath $candidate) {
-                $candidates += [pscustomobject]@{ Path = $candidate; Package = $package }
-            }
-        }
-    }
-    catch {
-    }
-
-    $nativeProgramFiles = if ($env:ProgramW6432) { $env:ProgramW6432 } else { $env:ProgramFiles }
-    $windowsAppsRoot = Join-Path $nativeProgramFiles 'WindowsApps'
-    if (Test-Path -LiteralPath $windowsAppsRoot) {
-        try {
-            $items = Get-ChildItem -LiteralPath $windowsAppsRoot -Directory -ErrorAction Stop |
-                Where-Object { $_.Name -like 'Microsoft.DesktopAppInstaller_*_8wekyb3d8bbwe' } |
-                Sort-Object Name -Descending
-
-            foreach ($item in $items) {
-                $candidate = Join-Path $item.FullName 'winget.exe'
-                if (Test-Path -LiteralPath $candidate) {
-                    $candidates += $candidate
-                }
-            }
-        }
-        catch {
-        }
-    }
-
-    return (Select-WingetPath -Candidates $candidates -NativeArchitecture (Get-NativeWindowsArchitecture))
-}
-
 function Ensure-WingetAvailable {
-    $wingetPath = Get-WingetPath
-    if ($wingetPath) {
-        Write-Log "winget already available at: $wingetPath"
-        return $wingetPath
+    if (-not (Test-RunningAsLocalSystem)) { throw 'WinGet provisioning must run as LocalSystem.' }
+    if ($PSVersionTable.PSEdition -ne 'Core' -or $PSVersionTable.PSVersion -lt $PowerShellMinimumVersion) {
+        throw "Microsoft.WinGet.Client under LocalSystem requires machine-wide PowerShell $PowerShellMinimumVersion or newer."
     }
 
-    Write-Log 'winget.exe not found.'
+    $programFiles = if ($env:ProgramW6432) { $env:ProgramW6432 } else { $env:ProgramFiles }
+    $moduleRoot = Join-Path $programFiles 'PowerShell\Modules'
+    $moduleDirectory = Join-Path $moduleRoot 'Microsoft.WinGet.Client'
+    $manifestPath = Join-Path $moduleDirectory "$WingetClientVersion\Microsoft.WinGet.Client.psd1"
+    if (-not (Test-Path -LiteralPath $moduleRoot)) { New-TrustedDirectory -Path $moduleRoot }
+    Assert-TrustedFileSystemPath -Path $moduleRoot -Directory
 
-    $isLocalSystem = $false
+    if (Test-Path -LiteralPath $moduleDirectory) {
+        Assert-TrustedFileSystemPath -Path $moduleDirectory -Directory
+    }
+
+    if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
+        # Resolve modules and their dependencies using only protected machine
+        # paths during provisioning.
+        $systemModuleRoot = Join-Path $PSHOME 'Modules'
+        Assert-TrustedFileSystemPath -Path $systemModuleRoot -Directory
+        $previousModulePath = $env:PSModulePath
+        $previousTls = [Net.ServicePointManager]::SecurityProtocol
+        try {
+            $env:PSModulePath = @($moduleRoot, $systemModuleRoot) -join [IO.Path]::PathSeparator
+            [Net.ServicePointManager]::SecurityProtocol = $previousTls -bor [Net.SecurityProtocolType]::Tls12
+
+            foreach ($name in @('PackageManagement', 'PowerShellGet')) {
+                $packagingModule = Get-Module -ListAvailable -Name $name | Select-Object -First 1
+                if (-not $packagingModule) { throw "Machine module '$name' is required to provision Microsoft.WinGet.Client." }
+                Assert-TrustedFileSystemPath -Path $packagingModule.Path
+                Import-Module -Name $packagingModule.Path -ErrorAction Stop
+            }
+
+            $repo = PowerShellGet\Get-PSRepository -Name PSGallery -ErrorAction Stop
+            if ($repo.SourceLocation.TrimEnd('/') -ne 'https://www.powershellgallery.com/api/v2') {
+                throw 'Unexpected PSGallery repository URL; refusing to install Microsoft.WinGet.Client.'
+            }
+
+            Write-Log "Installing Microsoft.WinGet.Client $WingetClientVersion for AllUsers."
+            PowerShellGet\Install-Module -Name Microsoft.WinGet.Client -RequiredVersion $WingetClientVersion `
+                -Repository PSGallery -Scope AllUsers -Force -Confirm:$false -ErrorAction Stop
+        }
+        finally {
+            [Net.ServicePointManager]::SecurityProtocol = $previousTls
+            $env:PSModulePath = $previousModulePath
+        }
+    }
+
+    Assert-TrustedFileSystemPath -Path $manifestPath
+    $module = Import-Module -Name $manifestPath -Global -PassThru -ErrorAction Stop
+    if ($module.Version -ne [version]$WingetClientVersion) { throw 'Unexpected Microsoft.WinGet.Client module version.' }
+
+    # A loaded module alone doesn't prove that the local WinGet runtime and its
+    # community source work under the scheduled task's SYSTEM token.
+    $probe = @(Microsoft.WinGet.Client\Find-WinGetPackage -Id '7zip.7zip' -MatchOption Equals `
+        -Source $WingetSourceName -ErrorAction Stop)
+    if ($probe.Count -ne 1 -or $probe[0].Id -ne '7zip.7zip') {
+        throw "WinGet source '$WingetSourceName' did not return the exact probe package."
+    }
+
+    Write-Log "Microsoft.WinGet.Client ${WingetClientVersion}: source '$WingetSourceName' verified as SYSTEM."
+}
+
+function Get-WingetRetryTime {
+    if (-not (Test-Path -LiteralPath $WingetRetryPath)) { return }
+
     try {
-        $isLocalSystem = [System.Security.Principal.WindowsIdentity]::GetCurrent().IsSystem
+        $retry = Read-TrustedText -Path $WingetRetryPath | ConvertFrom-Json -ErrorAction Stop
+        return [DateTimeOffset]::Parse([string]$retry.NotBeforeUtc, [Globalization.CultureInfo]::InvariantCulture)
     }
     catch {
+        Write-Log "Invalid WinGet retry state; will retry: $($_.Exception.Message)" 'WARN'
+    }
+}
+
+function Set-WingetRetryTime {
+    $retry = [DateTimeOffset]::UtcNow.AddMinutes($WingetRetryMinutes)
+    Write-TrustedText -Path $WingetRetryPath -Value (@{ NotBeforeUtc = $retry.ToString('o') } | ConvertTo-Json)
+    Write-Log "WinGet jobs deferred until $($retry.ToString('o')); ArtCraft remains available." 'WARN'
+}
+
+function Get-WingetInstalledPackages {
+    param([string]$PackageId, [string]$Name)
+
+    $parameters = @{ Source = $WingetSourceName; ErrorAction = 'Stop' }
+    if ($PackageId) { $parameters.Id = $PackageId; $parameters.MatchOption = 'Equals' }
+    if ($Name) { $parameters.Name = $Name; $parameters.MatchOption = 'Equals' }
+
+    Microsoft.WinGet.Client\Get-WinGetPackage @parameters
+}
+
+function Get-WingetOperationExitCode {
+    param($Result, [string]$Operation, [string]$PackageId)
+
+    if ($null -eq $Result -or @($Result).Count -ne 1) { throw "WinGet $Operation of '$PackageId' returned no unique result." }
+
+    $codeProperty = if ($Operation -eq 'Uninstall') { 'UninstallerErrorCode' } else { 'InstallerErrorCode' }
+    $nativeCode = [uint32]$Result.$codeProperty
+    $extendedCode = $Result.ExtendedErrorCode
+    $reboot = $Result.RebootRequired -or $nativeCode -in @(1641, 3010)
+    Write-Log "WinGet $Operation '$PackageId': status=$($Result.Status), code=$nativeCode, extended=$extendedCode, rebootRequired=$reboot."
+    if ($Result.Succeeded()) {
+        if ($reboot) { return 3010 }
+        return 0
     }
 
-    if ($isLocalSystem) {
-        Write-Log "App Installer package registration cannot run as LocalSystem; skipping Add-AppxPackage fallback for '$AppInstallerFamilyName'." 'ERROR'
-        Write-Log 'winget is unavailable. Install/provision App Installer, or verify winget path discovery for this device.' 'ERROR'
-        return $null
-    }
-
-    Write-Log "Attempting to register App Installer package family '$AppInstallerFamilyName'."
-
-    try {
-        Add-AppxPackage -RegisterByFamilyName -MainPackage $AppInstallerFamilyName
-        Start-Sleep -Seconds 3
-    }
-    catch {
-        Write-Log "Add-AppxPackage registration attempt failed: $($_.Exception.Message)" 'ERROR'
-    }
-
-    $wingetPath = Get-WingetPath
-    if ($wingetPath) {
-        Write-Log "winget became available after App Installer registration: $wingetPath"
-        return $wingetPath
-    }
-
-    Write-Log "winget is still unavailable after App Installer registration attempt." 'ERROR'
-    return $null
+    # A failed WinGet status must not become a queue success just because the
+    # underlying installer happened to return a reboot code.
+    if ($nativeCode -ne 0 -and $nativeCode -ne 3010) { return [BitConverter]::ToInt32([BitConverter]::GetBytes($nativeCode), 0) }
+    if ($extendedCode -and $extendedCode.HResult -ne 0) { return $extendedCode.HResult }
+    return 1
 }
 
 function Get-ArtCraftClientFunctionText {
@@ -3162,28 +3263,14 @@ function Get-MachineMsiProfiles {
     )
 }
 
-function Get-MachineInstallerArguments {
-    param([Parameter(Mandatory)][string]$PackageId)
+function Add-WingetMachineInstallerOptions {
+    param([hashtable]$Parameters, [string]$PackageId)
 
-    # --scope selects a manifest installer; it does not set MSI properties.
-    # These vendors' dual-context WiX installers default to per-user even though
-    # its winget manifest declares Scope: machine. Append, never --override.
+    # Scope selects a manifest installer; these dual-context WiX packages also
+    # need ALLUSERS=1. Append it without replacing the vendor's switches.
     if (@(Get-MachineMsiProfiles | Where-Object { $_.PackageId -eq $PackageId }).Count -gt 0) {
-        return @('--custom', 'ALLUSERS=1')
+        $Parameters.Custom = 'ALLUSERS=1'
     }
-}
-
-function Invoke-WingetQuery {
-    param([string]$WingetPath, [string[]]$Arguments)
-
-    Set-WingetOutputEncoding
-    $output = & $WingetPath @Arguments 2>&1 | Out-String
-    $code = $LASTEXITCODE
-    foreach ($line in ($output -split "`r?`n")) {
-        $displayLine = ConvertTo-WingetOutputLine -Line $line
-        if ($displayLine) { Write-Log "winget: $displayLine" }
-    }
-    return [pscustomobject]@{ ExitCode = $code; Output = $output }
 }
 
 function Test-RunningAsLocalSystem {
@@ -3405,83 +3492,166 @@ function Get-SystemProfileApplications {
     }
 }
 
+function Get-WingetInstalledProductCodes {
+    param([Parameter(Mandatory)]$Package)
+
+    # The pinned module exposes the installed version as a string. Read the
+    # installed COM metadata, never the product codes of an available manifest.
+    $property = [Microsoft.WinGet.Client.Engine.PSObjects.PSCatalogPackage].GetProperty(
+        'CatalogPackageCOM', [Reflection.BindingFlags]'Instance, NonPublic'
+    )
+    if (-not $property) { throw 'Installed-product metadata unavailable in the pinned WinGet client.' }
+
+    $installed = $property.GetValue($Package).InstalledVersion
+    if ($installed) { $installed.ProductCodes | Where-Object { $_ } | Select-Object -Unique }
+}
+
+function Get-WingetPackageRegistrations {
+    param([string[]]$ProductCodes, [object[]]$Registrations)
+
+    $Registrations | Where-Object { $_.ProductCode -in $ProductCodes } |
+        Group-Object -Property Scope, ProductCode | ForEach-Object { $_.Group[0] }
+}
+
 function Find-SystemProfileCatalogApp {
-    param([string]$WingetPath, $Candidate, [object[]]$Catalog, [object[]]$Registrations)
+    param($Candidate, [object[]]$Catalog, [object[]]$Registrations, [object[]]$InstalledPackages)
 
     $registration = $Candidate.Registration
     $evidence = $Candidate.MsiEvidence
     if (-not $evidence -and $registration.WindowsInstaller) {
         $evidence = Get-MsiRegistrationEvidence -Registration $registration
     }
-    # Stable vendor MSI identity also works when winget cannot correlate an
-    # old user installation. Never infer identity from a folder/display name.
     if ($evidence) {
         $profile = Get-MachineMsiProfiles | Where-Object { $_.UpgradeCode -eq $evidence.UpgradeCode } | Select-Object -First 1
         if ($profile) { return $Catalog | Where-Object { $_.PackageId -eq $profile.PackageId } | Select-Object -First 1 }
     }
 
-    # For other packages require an unambiguous ARP name in this scope AND an
-    # exact winget source correlation. Ambiguous/unknown products are logged,
-    # not guessed at. The uninstall is additionally restricted by product code.
-    $sameName = @($Registrations | Where-Object {
-        $_.Scope -eq $registration.Scope -and $_.DisplayName -eq $registration.DisplayName
-    } | Select-Object -ExpandProperty ProductCode -Unique)
-    if ($sameName.Count -ne 1) { return }
-    $result = Invoke-WingetQuery -WingetPath $WingetPath -Arguments @(
-        'list', '--name', $registration.DisplayName, '--exact', '--scope', $registration.Scope,
-        '--source', $WingetSourceName, '--accept-source-agreements', '--disable-interactivity'
-    )
-    if ($result.ExitCode -ne 0) { return }
-    $apps = @($Catalog | Where-Object {
-        $result.Output -match ('(?m)(?<!\S)' + [regex]::Escape($_.PackageId) + '(?!\S)')
-    } | Sort-Object -Property PackageId -Unique)
+    $ids = foreach ($package in $InstalledPackages) {
+        $codes = @(Get-WingetInstalledProductCodes -Package $package)
+        $matches = @(Get-WingetPackageRegistrations -ProductCodes $codes -Registrations $Registrations)
+        if ($matches.Count -eq 1 -and $matches[0].ProductCode -eq $registration.ProductCode -and
+            $matches[0].Scope -eq $registration.Scope) { $package.Id }
+    }
+    $apps = @($Catalog | Where-Object { $_.PackageId -in $ids } | Sort-Object -Property PackageId -Unique)
     if ($apps.Count -eq 1) { return $apps[0] }
 }
 
-function Test-WingetMachineInstallation {
-    param([string]$WingetPath, [string]$PackageId)
+function Test-WingetMachineRegistration {
+    param($Registration)
 
-    $result = Invoke-WingetQuery -WingetPath $WingetPath -Arguments @(
-        'list', '--id', $PackageId, '--exact', '--scope', 'machine', '--source', $WingetSourceName,
-        '--accept-source-agreements', '--disable-interactivity'
-    )
-    if ($result.ExitCode -ne 0 -or $result.Output -notmatch ('(?m)(?<!\S)' + [regex]::Escape($PackageId) + '(?!\S)')) { return $false }
-    $profile = Get-MachineMsiProfiles | Where-Object { $_.PackageId -eq $PackageId } | Select-Object -First 1
-    if ($profile) {
-        foreach ($root in @($env:ProgramW6432, $env:ProgramFiles, ${env:ProgramFiles(x86)}) | Select-Object -Unique) {
-            if ($root -and (Test-Path -LiteralPath (Join-Path $root $profile.Executable))) { return $true }
+    if ($Registration.Scope -ne 'machine' -or
+        (Test-SystemProfileAppDataPath -Path $Registration.InstallLocation)) { return $false }
+
+    if ($Registration.DisplayIcon -match '(?i)\.exe"?(,\s*-?\d+)?$' -and
+        (Test-SystemProfileAppDataPath -Path $Registration.DisplayIcon)) { return $false }
+
+    if ($Registration.WindowsInstaller -and [string]::IsNullOrWhiteSpace($Registration.InstallLocation)) {
+        # Some MSI products appear in HKLM but put their executable payload in
+        # the SYSTEM profile. Use the same evidence as the repair discovery.
+        $evidence = Get-MsiRegistrationEvidence -Registration $Registration
+        if (-not $evidence) { return $false }
+        foreach ($path in $evidence.ExecutablePaths) {
+            if (Test-SystemProfileAppDataPath -Path $path) { return $false }
         }
-        return $false
     }
+
     return $true
 }
 
-function Uninstall-SystemProfileApplication {
-    param([string]$WingetPath, [string]$PackageId, $Registration)
+function Test-WingetMachinePayload {
+    param([string]$PackageId)
 
-    $result = Invoke-WingetQuery -WingetPath $WingetPath -Arguments @(
-        'uninstall', '--id', $PackageId, '--exact', '--product-code', $Registration.ProductCode,
-        '--scope', $Registration.Scope, '--source', $WingetSourceName, '--silent',
-        '--accept-source-agreements', '--disable-interactivity'
-    )
-    # Only fall back when winget lacks correlation/uninstall metadata, not on
-    # arbitrary installer errors. Execute a validated product GUID, never an
-    # arbitrary registry command line. This also works for SYSTEM's user MSI.
-    if ($result.ExitCode -in @(-1978335212, -1978335185) -and $Registration.WindowsInstaller -and
-        $Registration.ProductCode -match '^\{[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}\}$') {
-        $msiexec = Join-Path $env:SystemRoot 'System32\msiexec.exe'
-        Write-Log "Using registered MSI uninstall for '$PackageId' product '$($Registration.ProductCode)'."
-        $msiArguments = @('/x', $Registration.ProductCode, '/qn', '/norestart')
-        if ($Registration.Scope -eq 'machine') { $msiArguments += 'ALLUSERS=1' }
-        $process = Start-Process -FilePath $msiexec -ArgumentList $msiArguments -Wait -PassThru
-        if ($process.ExitCode -ne 0) { throw "MSI uninstall of '$PackageId' returned $($process.ExitCode); retry after any required restart." }
+    $profile = Get-MachineMsiProfiles | Where-Object { $_.PackageId -eq $PackageId } | Select-Object -First 1
+    if (-not $profile) { return $true }
+
+    $roots = @($env:ProgramW6432, $env:ProgramFiles, ${env:ProgramFiles(x86)}) | Where-Object { $_ } | Select-Object -Unique
+    foreach ($root in $roots) {
+        if (Test-Path -LiteralPath (Join-Path $root $profile.Executable) -PathType Leaf) { return $true }
     }
-    elseif ($result.ExitCode -ne 0) { throw "Uninstall of '$PackageId' returned $($result.ExitCode)." }
 
-    $remaining = @(Get-RegisteredApplications | Where-Object {
-        $_.ProductCode -eq $Registration.ProductCode -and $_.Scope -eq $Registration.Scope
+    return $false
+}
+
+function Test-WingetMachineInstallation {
+    param([string]$PackageId)
+
+    $registrations = @(Get-RegisteredApplications -IncludeUnnamed)
+    foreach ($package in @(Get-WingetInstalledPackages -PackageId $PackageId)) {
+        $codes = @(Get-WingetInstalledProductCodes -Package $package)
+        $machine = @(Get-WingetPackageRegistrations -ProductCodes $codes -Registrations $registrations |
+            Where-Object { Test-WingetMachineRegistration -Registration $_ })
+        if ($machine.Count -gt 0 -and (Test-WingetMachinePayload -PackageId $PackageId)) { return $true }
+    }
+
+    return $false
+}
+
+function Get-WingetUninstallTarget {
+    param([string]$PackageId, $ExpectedRegistration)
+
+    $packages = @(Get-WingetInstalledPackages -PackageId $PackageId)
+    if ($packages.Count -eq 0) { return }
+    if ($packages.Count -ne 1 -or $packages[0].Id -ne $PackageId) {
+        throw "No unique installed WinGet package for '$PackageId'; refusing to uninstall."
+    }
+
+    $codes = @(Get-WingetInstalledProductCodes -Package $packages[0])
+    $registrations = @(Get-RegisteredApplications -IncludeUnnamed)
+    $matches = @(Get-WingetPackageRegistrations -ProductCodes $codes -Registrations $registrations)
+    if ($codes.Count -ne 1 -or $matches.Count -ne 1) {
+        throw "No unique uninstall registration for '$PackageId'; refusing to uninstall."
+    }
+
+    if ($ExpectedRegistration) {
+        if ($matches[0].ProductCode -ne $ExpectedRegistration.ProductCode -or $matches[0].Scope -ne $ExpectedRegistration.Scope) {
+            throw "WinGet does not resolve to the SYSTEM-profile registration for '$PackageId'; refusing to uninstall."
+        }
+    }
+    elseif (-not (Test-WingetMachineRegistration -Registration $matches[0])) {
+        throw "'$PackageId' is not a verified machine installation; refusing to uninstall."
+    }
+
+    return [pscustomobject]@{ Package = $packages[0]; Registration = $matches[0] }
+}
+
+function Invoke-WingetTargetUninstall {
+    param($Target, [string]$PackageId)
+
+    # The parameter set taking PSCatalogPackage uses the checked COM object
+    # directly, rather than doing another, potentially different lookup.
+    $result = Microsoft.WinGet.Client\Uninstall-WinGetPackage -PSCatalogPackage $Target.Package `
+        -Mode Silent -Confirm:$false -ErrorAction Stop
+    return (Get-WingetOperationExitCode -Result $result -Operation Uninstall -PackageId $PackageId)
+}
+
+function Export-WingetMachineInstaller {
+    param([string]$PackageId, [string]$Directory)
+
+    $package = @(Microsoft.WinGet.Client\Find-WinGetPackage -Id $PackageId -MatchOption Equals `
+        -Source $WingetSourceName -ErrorAction Stop)
+    if ($package.Count -ne 1 -or $package[0].Id -ne $PackageId) { throw "Cannot resolve exact source package '$PackageId'." }
+
+    $versions = @($package[0].AvailableVersions | Where-Object { $_ })
+    if ($versions.Count -eq 0) { throw "No source version for '$PackageId'." }
+    $version = $versions[0]
+
+    # Export validates the manifest hash. A new protected directory ensures
+    # that leftovers cannot satisfy the postcondition.
+    $null = New-Item -Path $Directory -ItemType Directory -ErrorAction Stop
+    $result = Microsoft.WinGet.Client\Export-WinGetPackage -Id $PackageId -MatchOption Equals -Source $WingetSourceName `
+        -Version $version -Scope System -DownloadDirectory $Directory -SkipDependencies -Confirm:$false -ErrorAction Stop
+    if ($null -eq $result -or @($result).Count -ne 1 -or -not $result.Succeeded()) {
+        throw "Machine installer export failed for '$PackageId' (status=$($result.Status), extended=$($result.ExtendedErrorCode)); original installation retained."
+    }
+
+    $installers = @(Get-ChildItem -LiteralPath $Directory -File -ErrorAction Stop | Where-Object {
+        $_.Extension -in @('.exe', '.msi', '.msix', '.msixbundle', '.appx', '.appxbundle', '.zip') -and
+        $_.Length -gt 0 -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint)
     })
-    if ($remaining.Count -gt 0) { throw "Registration '$($Registration.ProductCode)' still exists after uninstall; machine install deferred." }
+    if ($installers.Count -ne 1) { throw "Export did not provide one installer for '$PackageId'; original installation retained." }
+
+    Write-Log "Verified machine installer export for '$PackageId' version '$version': '$($installers[0].Name)'."
+    return $version
 }
 
 function Write-ScopeRepairJournal {
@@ -3505,7 +3675,7 @@ function Add-ScopeRepairIntent {
 }
 
 function Invoke-SystemProfileRepairs {
-    param([string]$WingetPath)
+    param([AllowEmptyCollection()][object[]]$InstalledPackages)
 
     $script:ScopeRepairFailures = @()
     $script:MsiInspectionFailures = @()
@@ -3525,7 +3695,7 @@ function Invoke-SystemProfileRepairs {
     $repairs = @{}
     $candidates = @(Get-SystemProfileApplications -Registrations $registrations)
     foreach ($candidate in $candidates) {
-        $app = Find-SystemProfileCatalogApp -WingetPath $WingetPath -Candidate $candidate -Catalog $catalog -Registrations $registrations
+        $app = Find-SystemProfileCatalogApp -Candidate $candidate -Catalog $catalog -Registrations $registrations -InstalledPackages $InstalledPackages
         if (-not $app) {
             Write-Log "No unambiguous allowed catalog package for '$($candidate.Registration.DisplayName)'; leaving registration and files untouched." 'WARN'
             continue
@@ -3540,293 +3710,156 @@ function Invoke-SystemProfileRepairs {
     }
     Write-Log "SYSTEM-profile inventory: registrations=$($registrations.Count) suspects=$($candidates.Count) repairPackages=$($repairs.Count) MSI-inspection-failures=$(@($script:MsiInspectionFailures | Select-Object -Unique).Count)."
     foreach ($packageId in @($repairs.Keys)) {
+        $downloadDir = Join-Path $BaseDir ('Scope-Repair-Download-' + [Guid]::NewGuid().ToString('N'))
+        $code = 0
+        $rebootRequired = $false
+        $state = 'Failed'
         try {
-            $downloadDir = Join-Path $BaseDir ('Scope-Repair-Download-' + (ConvertTo-SafeQueueFileName -Id $packageId))
-            # `show` can return success even with no applicable installer.
-            # Resolve and download the machine installer before uninstalling;
-            # this also catches source/network/hash failures non-destructively.
-            $preflight = Invoke-WingetQuery -WingetPath $WingetPath -Arguments @(
-                'download', '--id', $packageId, '--exact', '--scope', 'machine', '--source', $WingetSourceName,
-                '--download-directory', $downloadDir, '--skip-dependencies',
-                '--accept-package-agreements', '--accept-source-agreements', '--disable-interactivity'
-            )
-            if ($preflight.ExitCode -ne 0) { throw "No machine installer available for '$packageId'; original installation retained." }
+            $version = Export-WingetMachineInstaller -PackageId $packageId -Directory $downloadDir
             if (@($journal | Where-Object { $_.PackageId -eq $packageId }).Count -eq 0) {
                 $journal += [pscustomobject]@{ PackageId = $packageId; StartedAt = (Get-Date).ToString('o') }
             }
-            # Write BEFORE removing anything. Retain this intent across failed
-            # downloads, queue failures, process termination and device restarts.
+            # Persist the intent before removing anything, for interrupted repairs.
             Write-ScopeRepairJournal -Entries $journal
             foreach ($registration in @($repairs[$packageId] | Sort-Object -Property Scope, ProductCode -Unique)) {
-                Uninstall-SystemProfileApplication -WingetPath $WingetPath -PackageId $packageId -Registration $registration
+                $target = Get-WingetUninstallTarget -PackageId $packageId -ExpectedRegistration $registration
+                if (-not $target) { throw "Cannot resolve SYSTEM-profile registration for '$packageId'; original installation retained." }
+
+                $code = Invoke-WingetTargetUninstall -Target $target -PackageId $packageId
+                if ($code -notin @(0, 3010)) { throw "Legacy uninstall returned $code; repair intent retained." }
+                $rebootRequired = $rebootRequired -or $code -eq 3010
+
+                $remaining = @(Get-RegisteredApplications -IncludeUnnamed | Where-Object {
+                    $_.Scope -eq $registration.Scope -and $_.ProductCode -eq $registration.ProductCode
+                })
+                if ($remaining.Count -gt 0) { throw 'Legacy registration remains after uninstall; repair intent retained.' }
             }
-            if (-not (Test-WingetMachineInstallation -WingetPath $WingetPath -PackageId $packageId)) {
-                $code = Invoke-WingetInstall -WingetPath $WingetPath -PackageId $packageId
-                if ($code -ne 0) { throw "Machine reinstall of '$packageId' failed ($code); repair intent retained." }
+
+            if (-not (Test-WingetMachineInstallation -PackageId $packageId)) {
+                $code = Invoke-WingetInstall -PackageId $packageId -Version $version
+                if ($code -notin @(0, 3010)) { throw "Machine reinstall returned $code; repair intent retained." }
+                $rebootRequired = $rebootRequired -or $code -eq 3010
+                Assert-WingetMachineInstallation -PackageId $packageId -ExitCode $code
             }
-            $remaining = @(Get-SystemProfileApplications | Where-Object {
-                $app = Find-SystemProfileCatalogApp -WingetPath $WingetPath -Candidate $_ -Catalog $catalog -Registrations @(Get-RegisteredApplications)
-                $app -and $app.PackageId -eq $packageId
-            })
-            if ($remaining.Count -gt 0 -or -not (Test-WingetMachineInstallation -WingetPath $WingetPath -PackageId $packageId)) {
-                throw "Machine installation of '$packageId' could not be verified; repair intent retained."
-            }
+
             $journal = @($journal | Where-Object { $_.PackageId -ne $packageId })
             Write-ScopeRepairJournal -Entries $journal
-            Write-Log "SYSTEM-profile repair completed for '$packageId'."
-            if (Test-Path -LiteralPath $downloadDir) { Remove-Item -LiteralPath $downloadDir -Recurse -Force }
+            $state = 'Succeeded'
+            $code = if ($rebootRequired) { 3010 } else { 0 }
+            $message = 'SYSTEM-Profil repariert.'
         }
         catch {
             $script:ScopeRepairFailures += $packageId
-            Write-Log "SYSTEM-profile repair failed for '$packageId': $($_.Exception.Message)" 'ERROR'
+            $message = $_.Exception.Message
+            if ($code -in @(0, 3010)) { $code = 1 }
         }
+        finally {
+            if (Test-Path -LiteralPath $downloadDir) { Remove-Item -LiteralPath $downloadDir -Recurse -Force -ErrorAction SilentlyContinue }
+        }
+
+        if ($rebootRequired) { $message += ' Neustart erforderlich.' }
+        Write-Log "SYSTEM-profile repair '$packageId': state=$state, code=$code, $message"
+        $item = New-QueueItem -Action Repair -PackageId $packageId -DisplayName $packageId -Source System
+        $itemPath = Get-QueueItemPath -Directory $QueueRunningDir -Id $item.Id
+        $item.StartedAt = $item.CreatedAt
+        $null = Write-QueueItemFile -Item $item -Path $itemPath -DefaultState Running
+        Complete-QueueItem -Id $item.Id -State $state -ExitCode $code -Message $message
+    }
+}
+
+function Assert-WingetMachineInstallation {
+    param([string]$PackageId, [int]$ExitCode)
+
+    if (-not (Test-WingetMachineInstallation -PackageId $PackageId)) {
+        $script:ScopeRepairFailures += $PackageId
+        Add-ScopeRepairIntent -PackageId $PackageId
+        $message = "WinGet reported success for '$PackageId' (code=$ExitCode), but a machine installation could not be verified."
+        if ($ExitCode -eq 3010) { $message += ' Neustart erforderlich.' }
+        throw $message
     }
 }
 
 function Invoke-WingetInstall {
-    param(
-        [Parameter(Mandatory)][string]$WingetPath,
-        [Parameter(Mandatory)][string]$PackageId,
-        [string]$QueueItemId
-    )
+    param([Parameter(Mandatory)][string]$PackageId, [string]$Version, [string]$QueueItemId)
 
-    $arguments = @(
-        'install'
-        '--id', $PackageId
-        '--source', $WingetSourceName
-        '--exact'
-        '--scope', 'machine'
-        '--silent'
-        '--accept-package-agreements'
-        '--accept-source-agreements'
-        '--disable-interactivity'
-    )
-    $arguments += @(Get-MachineInstallerArguments -PackageId $PackageId)
-
-    Write-Log "Executing: `"$WingetPath`" $($arguments -join ' ')"
     if ($QueueItemId) {
-        Update-QueueItemProgress -Id $QueueItemId -Stage 'Install' -StageText 'Installation läuft...' -IsIndeterminate:$true
+        Update-QueueItemProgress -Id $QueueItemId -Stage Install -StageText 'Installation läuft...' -IsIndeterminate:$true
     }
 
-    Set-WingetOutputEncoding
-    & $WingetPath @arguments 2>&1 | ForEach-Object {
-        $line = [string]$_
-        $displayLine = ConvertTo-WingetOutputLine -Line $line
-        if ($displayLine) { Write-Log "winget: $displayLine" }
+    $options = @{
+        Id = $PackageId; Source = $WingetSourceName; MatchOption = 'Equals'
+        Scope = 'System'; Mode = 'Silent'; Confirm = $false; ErrorAction = 'Stop'
+    }
+    if ($Version) { $options.Version = $Version }
+    Add-WingetMachineInstallerOptions -Parameters $options -PackageId $PackageId
 
-        if ($QueueItemId) {
-            $percent = Get-ProgressPercentFromLine -Line $line
-            if ($null -ne $percent) {
-                Update-QueueItemProgress -Id $QueueItemId -Stage 'Download' -StageText ("Download läuft... {0}%" -f $percent) -ProgressPercent $percent -IsIndeterminate:$false
-            }
-        }
-    }
-    $exitCode = $LASTEXITCODE
-
-    if ($exitCode -eq 0 -and -not (Test-WingetMachineInstallation -WingetPath $WingetPath -PackageId $PackageId)) {
-        $script:ScopeRepairFailures += $PackageId
-        Add-ScopeRepairIntent -PackageId $PackageId
-        throw "winget reported success for '$PackageId', but a machine installation could not be verified."
-    }
-    if ($exitCode -eq 0) {
-        foreach ($candidate in @(Get-SystemProfileApplications)) {
-            $app = Find-SystemProfileCatalogApp -WingetPath $WingetPath -Candidate $candidate -Catalog @(Get-AppCatalogObjects) -Registrations @(Get-RegisteredApplications)
-            if ($app -and $app.PackageId -eq $PackageId) {
-                $script:ScopeRepairFailures += $PackageId
-                Add-ScopeRepairIntent -PackageId $PackageId
-                throw "'$PackageId' installed into SYSTEM AppData despite --scope machine; refusing to report success."
-            }
-        }
-    }
-    return $exitCode
+    $result = Microsoft.WinGet.Client\Install-WinGetPackage @options
+    return (Get-WingetOperationExitCode -Result $result -Operation Install -PackageId $PackageId)
 }
 
 function Invoke-WingetUninstall {
-    param(
-        [Parameter(Mandatory)][string]$WingetPath,
-        [Parameter(Mandatory)][string]$PackageId,
-        [string]$QueueItemId
-    )
+    param([Parameter(Mandatory)][string]$PackageId, [string]$QueueItemId)
 
-    $arguments = @(
-        'uninstall'
-        '--id', $PackageId
-        '--source', $WingetSourceName
-        '--exact'
-        '--scope', 'machine'
-        '--silent'
-        '--accept-source-agreements'
-        '--disable-interactivity'
-    )
-
-    Write-Log "Executing: `"$WingetPath`" $($arguments -join ' ')"
     if ($QueueItemId) {
-        Update-QueueItemProgress -Id $QueueItemId -Stage 'Uninstall' -StageText 'Deinstallation läuft...' -IsIndeterminate:$true
+        Update-QueueItemProgress -Id $QueueItemId -Stage Uninstall -StageText 'Deinstallation läuft...' -IsIndeterminate:$true
     }
+    $target = Get-WingetUninstallTarget -PackageId $PackageId
+    if (-not $target) { return 0 }
 
-    Set-WingetOutputEncoding
-    & $WingetPath @arguments 2>&1 | ForEach-Object {
-        $line = [string]$_
-        $displayLine = ConvertTo-WingetOutputLine -Line $line
-        if ($displayLine) { Write-Log "winget: $displayLine" }
-
-        if ($QueueItemId) {
-            $percent = Get-ProgressPercentFromLine -Line $line
-            if ($null -ne $percent) {
-                Update-QueueItemProgress -Id $QueueItemId -Stage 'Uninstall' -StageText ("Deinstallation läuft... {0}%" -f $percent) -ProgressPercent $percent -IsIndeterminate:$false
-            }
-        }
-    }
-    $exitCode = $LASTEXITCODE
-
-    return $exitCode
+    return (Invoke-WingetTargetUninstall -Target $target -PackageId $PackageId)
 }
 
 function Invoke-WingetUpgradeAll {
-    param(
-        [Parameter(Mandatory)][string]$WingetPath,
-        [string]$QueueItemId
-    )
+    param([string]$QueueItemId, [string[]]$MachinePackageIds)
 
-    if ($script:ScopeRepairFailures.Count -gt 0) {
-        throw "Automatic upgrades deferred because SYSTEM-profile repairs failed: $($script:ScopeRepairFailures -join ', ')."
-    }
-    # Never follow provider filtering with --all: winget would rediscover the
-    # custom-managed MSI and become a competing updater. No global pins/settings.
     $failure = 0
-    $installedSet = Get-InstalledPackageIdSet
-    foreach ($packageId in @($installedSet | Sort-Object)) {
-        if (Test-ArtCraftManagedPackage -PackageId $packageId) { continue }
-        if ($packageId -notmatch '^[A-Za-z0-9][A-Za-z0-9._+\-]{1,255}$') {
-            Write-Log "Unsafe exported package identifier ignored: '$packageId'." 'WARN'
-            continue
+    $rebootRequired = $false
+    $updates = @(Get-WingetInstalledPackages | Where-Object {
+        $_.IsUpdateAvailable -and $_.Id -in $MachinePackageIds -and -not (Test-ArtCraftManagedPackage -PackageId $_.Id)
+    } |
+        Sort-Object Id -Unique)
+    foreach ($package in $updates) {
+        $packageId = [string]$package.Id
+        try {
+            Update-QueueItemProgress -Id $QueueItemId -Stage Upgrade -StageText "Updates: $packageId" -IsIndeterminate:$true
+            $options = @{
+                Id = $packageId; MatchOption = 'Equals'; Source = $WingetSourceName; Scope = 'System'; Mode = 'Silent'
+                Confirm = $false; ErrorAction = 'Stop'
+            }
+            Add-WingetMachineInstallerOptions -Parameters $options -PackageId $packageId
+
+            $result = Microsoft.WinGet.Client\Update-WinGetPackage @options
+            $code = Get-WingetOperationExitCode -Result $result -Operation Update -PackageId $packageId
+            if ($code -eq 3010) { $rebootRequired = $true }
+            if ($code -in @(0, 3010)) { Assert-WingetMachineInstallation -PackageId $packageId -ExitCode $code }
+            else { $failure = $code }
         }
-        if ($QueueItemId) {
-            Update-QueueItemProgress -Id $QueueItemId -Stage 'Upgrade' -StageText "Updates: $packageId" -IsIndeterminate:$true
-        }
-        $result = Invoke-WingetQuery -WingetPath $WingetPath -Arguments (@(
-            'upgrade', '--id', $packageId, '--exact', '--source', $WingetSourceName,
-            '--scope', 'machine', '--silent', '--accept-package-agreements',
-            '--accept-source-agreements', '--disable-interactivity'
-        ) + @(Get-MachineInstallerArguments -PackageId $packageId))
-        if ($result.ExitCode -notin @(0, -1978335189, -1978335212)) { # current / no machine match
-            Write-Log "$packageId machine upgrade failed ($($result.ExitCode))." 'ERROR'
-            $failure = $result.ExitCode
-        }
-        if (@(Get-MachineMsiProfiles | Where-Object { $_.PackageId -eq $packageId }).Count -gt 0 -and
-            -not (Test-WingetMachineInstallation -WingetPath $WingetPath -PackageId $packageId)) {
-            throw "$packageId machine installation could not be verified after upgrade."
+        catch {
+            Write-Log "WinGet update '$packageId' failed: $($_.Exception.Message)" 'ERROR'
+            $failure = 1
         }
     }
-    return $failure
+
+    return [pscustomobject]@{ ExitCode = $failure; RebootRequired = $rebootRequired }
 }
 
 function Update-WingetPackagesSnapshot {
-    param(
-        [Parameter(Mandatory)][string]$WingetPath,
-        [Parameter(Mandatory)][string]$DestinationPath,
-        [string]$QueueItemId
-    )
+    param([AllowEmptyCollection()][object[]]$InstalledPackages = @(Get-WingetInstalledPackages))
 
-    New-TrustedDirectory -Path $BaseDir
+    $registrations = @(Get-RegisteredApplications -IncludeUnnamed)
+    foreach ($package in $InstalledPackages) {
+        if (-not $package.Id) { throw 'WinGet returned an installed package without an ID.' }
+        if ($package.Id -in $script:ScopeRepairFailures -or (Test-ArtCraftManagedPackage -PackageId $package.Id)) { continue }
 
-    # WinGet writes the export itself. Keep it inside the protected service
-    # boundary rather than accepting data from a shared TEMP directory.
-    $tempFile = Join-Path $BaseDir ("winget-export-{0}.json" -f [Guid]::NewGuid().ToString('N'))
-
-    $arguments = @(
-        'export'
-        '--output', $tempFile
-        '--source', $WingetSourceName
-        '--accept-source-agreements'
-        '--disable-interactivity'
-    )
-
-    Write-Log 'Refreshing installed package snapshot.'
-    if ($QueueItemId) {
-        Update-QueueItemProgress -Id $QueueItemId -Stage 'Snapshot' -StageText 'Installationsdaten werden aktualisiert...' -IsIndeterminate:$true
-    }
-    Set-WingetOutputEncoding
-    $output = & $WingetPath @arguments 2>&1 | Out-String
-    $exitCode = $LASTEXITCODE
-
-    $unmatchedPackageCount = 0
-    if ($output) {
-        foreach ($line in ($output -split "`r?`n")) {
-            $displayLine = ConvertTo-WingetOutputLine -Line $line
-            if (-not $displayLine) { continue }
-
-            if ($displayLine -match '^Installed package is not available from (?:any )?source:') {
-                $unmatchedPackageCount++
-                continue
-            }
-
-            Write-Log "winget export: $displayLine"
-        }
-    }
-    if ($unmatchedPackageCount -gt 0) {
-        Write-Log "winget export ignored $unmatchedPackageCount installed packages that are not represented in source '$WingetSourceName'."
-    }
-
-    if ($exitCode -ne 0) {
-        Write-Log "winget export failed with code $exitCode; snapshot was not updated." 'WARN'
-        if (Test-Path -LiteralPath $tempFile) {
-            Remove-Item -LiteralPath $tempFile -Force -ErrorAction SilentlyContinue
-        }
-        return $false
-    }
-
-    if (-not (Test-Path -LiteralPath $tempFile)) {
-        Write-Log 'winget export did not produce an output file; snapshot was not updated.' 'WARN'
-        return $false
-    }
-
-    try {
-        $raw = Read-TrustedText -Path $tempFile
-        $export = $raw | ConvertFrom-Json
-
-        $packageIds = @()
-        foreach ($source in @($export.Sources)) {
-            foreach ($pkg in @($source.Packages)) {
-                if ($pkg.PackageIdentifier) {
-                    $packageIds += [string]$pkg.PackageIdentifier
-                }
-                elseif ($pkg.PackageId) {
-                    $packageIds += [string]$pkg.PackageId
-                }
-            }
-        }
-
-        $packageIds = $packageIds |
-            Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
-            ForEach-Object { $_.Trim() } |
-            Sort-Object -Unique
-        # A correlated SYSTEM-profile copy is not a usable machine install.
-        # Do not let export turn a failed migration into "already installed".
-        $packageIds = @($packageIds | Where-Object { $_ -notin $script:ScopeRepairFailures })
-
-        $snapshot = [ordered]@{
-            GeneratedAt          = (Get-Date).ToString('o')
-            InstalledPackageIds  = @($packageIds)
-        }
-
-        Write-TrustedText -Path $DestinationPath -Value ($snapshot | ConvertTo-Json -Depth 5)
-        Write-Log "WinGet inventory staging written to '$DestinationPath' (count=$(@($packageIds).Count))."
-        return $true
-    }
-    catch {
-        Write-Log "Failed to write installed package snapshot: $($_.Exception.Message)" 'WARN'
-        return $false
-    }
-    finally {
-        if (Test-Path -LiteralPath $tempFile) {
-            Remove-Item -LiteralPath $tempFile -Force -ErrorAction SilentlyContinue
-        }
+        $codes = @(Get-WingetInstalledProductCodes -Package $package)
+        $machine = @(Get-WingetPackageRegistrations -ProductCodes $codes -Registrations $registrations |
+            Where-Object { Test-WingetMachineRegistration -Registration $_ })
+        if ($machine.Count -gt 0 -and (Test-WingetMachinePayload -PackageId $package.Id)) { [string]$package.Id }
     }
 }
 
 function Update-InstalledPackagesSnapshot {
-    param([AllowEmptyString()][string]$WingetPath, [string]$QueueItemId)
+    param([AllowNull()][string[]]$WingetPackageIds)
 
     # Validate ownership/inventory before changing the published snapshot.
     $ownership = @(Get-ArtCraftOwnership)
@@ -3846,46 +3879,36 @@ function Update-InstalledPackagesSnapshot {
             Write-Log "Corrupt installed snapshot quarantined to '$quarantine': $($_.Exception.Message)" 'WARN'
         }
     }
-    $wingetRefreshed = $false
-    $staging = Join-Path $BaseDir ('winget-snapshot-' + [Guid]::NewGuid().ToString('N') + '.tmp')
-    try {
-        if ($WingetPath) {
-            $wingetRefreshed = Update-WingetPackagesSnapshot -WingetPath $WingetPath -DestinationPath $staging -QueueItemId $QueueItemId
-            if ($wingetRefreshed) {
-                $loaded = Read-TrustedText -Path $staging | ConvertFrom-Json
-                $previous = @($loaded.InstalledPackageIds)
-            }
-        }
-        $ids = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
-        foreach ($id in $previous) {
-            if ($id -and -not (Test-ArtCraftManagedPackage -PackageId $id) -and $id -notin $script:ScopeRepairFailures) { [void]$ids.Add($id) }
-        }
-        foreach ($record in $inventory) { if ($record.Healthy) { [void]$ids.Add($record.PackageId) } }
-        $packages = foreach ($definition in Get-ArtCraftDefinitions) {
-            $records = @($inventory | Where-Object { $_.PackageId -eq $definition.PackageId })
-            $owner = @($ownership | Where-Object { $_.PackageId -eq $definition.PackageId } | Select-Object -First 1)
-            if ($records.Count -eq 0 -and $owner.Count -eq 0) { continue }
-            $record = @($records | Sort-Object Healthy -Descending | Select-Object -First 1)
-            [pscustomobject]@{
-                PackageId = $definition.PackageId; Provider = 'ArtCraft'
-                Version = if ($record.Count) { [string]$record[0].Version } else { '' }
-                Architecture = if ($record.Count) { [string]$record[0].Architecture } else { '' }
-                Scope = if ($record.Count) { [string](Get-QueueObjectValue $record[0] 'Scope' '') } else { '' }
-                Healthy = ($record.Count -gt 0 -and $record[0].Healthy)
-                LatestVersion = if ($owner.Count) { Get-QueueObjectValue $owner[0] 'LatestVersion' '' } else { '' }
-                LastCheckedUtc = if ($owner.Count) { Get-QueueObjectValue $owner[0] 'LastCheckedUtc' '' } else { '' }
-                LastError = if ($owner.Count) { Get-QueueObjectValue $owner[0] 'LastError' '' } else { '' }
-                MetadataStale = if ($owner.Count) { [bool](Get-QueueObjectValue $owner[0] 'MetadataStale' $false) } else { $false }
-                RebootRequired = if ($owner.Count) { [bool](Get-QueueObjectValue $owner[0] 'RebootRequired' $false) } else { $false }
-            }
-        }
-        $snapshot = [ordered]@{ GeneratedAt = (Get-Date).ToString('o'); InstalledPackageIds = @($ids | Sort-Object)
-            WingetRefreshed = $wingetRefreshed; Packages = @($packages) }
-        Write-TrustedText -Path $InstalledPackagesPath -Value ($snapshot | ConvertTo-Json -Depth 8)
-        Write-Log "Installed package snapshot written to '$InstalledPackagesPath' (count=$($ids.Count), ArtCraft=$(@($inventory | Where-Object Healthy).Count), wingetRefreshed=$wingetRefreshed)."
-        return $true
+    $wingetRefreshed = $null -ne $WingetPackageIds
+    if ($wingetRefreshed) { $previous = $WingetPackageIds }
+    $ids = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($id in $previous) {
+        if ($id -and -not (Test-ArtCraftManagedPackage -PackageId $id) -and $id -notin $script:ScopeRepairFailures) { [void]$ids.Add($id) }
     }
-    finally { if (Test-Path -LiteralPath $staging) { Remove-Item -LiteralPath $staging -Force } }
+    foreach ($record in $inventory) { if ($record.Healthy) { [void]$ids.Add($record.PackageId) } }
+    $packages = foreach ($definition in Get-ArtCraftDefinitions) {
+        $records = @($inventory | Where-Object { $_.PackageId -eq $definition.PackageId })
+        $owner = @($ownership | Where-Object { $_.PackageId -eq $definition.PackageId } | Select-Object -First 1)
+        if ($records.Count -eq 0 -and $owner.Count -eq 0) { continue }
+        $record = @($records | Sort-Object Healthy -Descending | Select-Object -First 1)
+        [pscustomobject]@{
+            PackageId = $definition.PackageId; Provider = 'ArtCraft'
+            Version = if ($record.Count) { [string]$record[0].Version } else { '' }
+            Architecture = if ($record.Count) { [string]$record[0].Architecture } else { '' }
+            Scope = if ($record.Count) { [string](Get-QueueObjectValue $record[0] 'Scope' '') } else { '' }
+            Healthy = ($record.Count -gt 0 -and $record[0].Healthy)
+            LatestVersion = if ($owner.Count) { Get-QueueObjectValue $owner[0] 'LatestVersion' '' } else { '' }
+            LastCheckedUtc = if ($owner.Count) { Get-QueueObjectValue $owner[0] 'LastCheckedUtc' '' } else { '' }
+            LastError = if ($owner.Count) { Get-QueueObjectValue $owner[0] 'LastError' '' } else { '' }
+            MetadataStale = if ($owner.Count) { [bool](Get-QueueObjectValue $owner[0] 'MetadataStale' $false) } else { $false }
+            RebootRequired = if ($owner.Count) { [bool](Get-QueueObjectValue $owner[0] 'RebootRequired' $false) } else { $false }
+        }
+    }
+    $snapshot = [ordered]@{ GeneratedAt = (Get-Date).ToString('o'); InstalledPackageIds = @($ids | Sort-Object)
+        WingetRefreshed = $wingetRefreshed; Packages = @($packages) }
+    Write-TrustedText -Path $InstalledPackagesPath -Value ($snapshot | ConvertTo-Json -Depth 8)
+    Write-Log "Installed package snapshot written to '$InstalledPackagesPath' (count=$($ids.Count), ArtCraft=$(@($inventory | Where-Object Healthy).Count), wingetRefreshed=$wingetRefreshed)."
+    return $true
 }
 
 function Get-InstalledPackageIdSet {
@@ -3916,48 +3939,11 @@ function Get-InstalledPackageIdSet {
 }
 
 function Invoke-RequiredSoftwarePolicy {
-    param([string]$WingetPath)
-
-    if (-not (Test-SoftwareCatalogPolicyEnabled)) {
-        Write-Log 'Required software policy skipped because Softwarekatalog policy is disabled or not configured.' 'WARN'
-        return [pscustomobject]@{ Installed = 0; Failed = 0; Skipped = 0 }
-    }
-
-    if (-not (Test-RequiredEnforcementEnabled)) {
-        Write-Log 'Required software enforcement is disabled by policy.'
-        return [pscustomobject]@{ Installed = 0; Failed = 0; Skipped = 0 }
-    }
-
-    $requiredAliases = @(Get-RequiredAliases)
-    if ($requiredAliases.Count -lt 1) {
-        Write-Log 'No required software configured by policy.'
-        return [pscustomobject]@{ Installed = 0; Failed = 0; Skipped = 0 }
-    }
-
-    if ($WingetPath -or (Test-ArtCraftEnabled) -or @(Get-ArtCraftOwnership).Count -gt 0) {
-        try {
-            Invoke-WithWingetLock -TimeoutSeconds 2 -ScriptBlock {
-                $null = Update-InstalledPackagesSnapshot -WingetPath $WingetPath
-            } | Out-Null
-        }
-        catch {
-            Write-Log "Could not refresh snapshot before required queueing: $($_.Exception.Message)" 'WARN'
-        }
-    }
-
-    try {
-        $queued = Ensure-RequiredSoftwareQueued -TimeoutSeconds 5
-    }
-    catch {
-        Write-Log "Required software queueing failed: $($_.Exception.Message)" 'WARN'
-        throw
-    }
-
-    if ($queued -gt 0) {
+    # Only the queue worker can refresh WinGet inventory. A policy trigger must
+    # never enqueue against a published (possibly stale) snapshot.
+    if ((Test-SoftwareCatalogPolicyEnabled) -and (Test-RequiredEnforcementEnabled) -and @(Get-RequiredAliases).Count -gt 0) {
         [void](Start-QueueWorkerIfAvailable)
     }
-
-    return [pscustomobject]@{ Installed = 0; Failed = 0; Skipped = 0; Queued = $queued }
 }
 
 function Reset-RunningQueueItems {
@@ -4000,6 +3986,8 @@ function Reset-RunningQueueItems {
 }
 
 function Get-NextQueuedItem {
+    param([switch]$SkipWinget)
+
     Ensure-QueueDirectories
 
     foreach ($file in @(Get-QueueItemFiles -Directory $QueuePendingDir | Sort-Object CreationTimeUtc, Name)) {
@@ -4008,6 +3996,8 @@ function Get-NextQueuedItem {
             Move-CorruptQueueFileToFailed -Path $file.FullName -Message 'Pending queue item could not be read.'
             continue
         }
+
+        if ($SkipWinget -and (Test-QueueItemNeedsWinget -Item $item)) { continue }
 
         $runningPath = Get-QueueItemPath -Directory $QueueRunningDir -Id $item.Id
         try {
@@ -4076,26 +4066,43 @@ function Complete-QueueItem {
     Publish-QueueStateSnapshot
 }
 
-function Invoke-QueuedItem {
-    param(
-        [Parameter(Mandatory)]$Item,
-        [AllowEmptyString()][string]$WingetPath
-    )
+function Test-QueueItemNeedsWinget {
+    param($Item)
 
-    if ($Item.Action -eq 'UpgradeAll') {
-        $exitCode = Invoke-ArtCraftUpdates
-        if ($WingetPath) {
-            $wingetCode = Invoke-WingetUpgradeAll -WingetPath $WingetPath -QueueItemId $Item.Id
-            if ($wingetCode -ne 0) { $exitCode = $wingetCode }
-        }
-        $null = Update-InstalledPackagesSnapshot -WingetPath $WingetPath -QueueItemId $Item.Id
-        if ($exitCode -in @(0, 3010)) {
-            $message = if ($exitCode -eq 3010) { 'Updates abgeschlossen. Neustart erforderlich.' } else { 'Updates abgeschlossen.' }
-            Complete-QueueItem -Id $Item.Id -State Succeeded -ExitCode $exitCode -Message $message
+    if ($Item.Action -eq 'UpgradeArtCraft') { return $false }
+    if ($Item.Action -eq 'UpgradeAll') { return $true }
+    if ($Item.Action -notin @('Install', 'Uninstall')) { return $false }
+
+    $app = Get-AppCatalogObjectByAlias -Alias ([string]$Item.Alias)
+    return ($app -and -not (Test-ArtCraftManagedPackage -PackageId $app.PackageId))
+}
+
+function Invoke-QueuedItem {
+    param([Parameter(Mandatory)]$Item, [AllowNull()][string[]]$WingetPackageIds)
+
+    if ($Item.Action -in @('UpgradeAll', 'UpgradeArtCraft')) {
+        if ($Item.Action -eq 'UpgradeArtCraft') {
+            $exitCode = Invoke-ArtCraftUpdates
+            $rebootRequired = $exitCode -eq 3010
         }
         else {
-            Complete-QueueItem -Id $Item.Id -State Failed -ExitCode $exitCode -Message "Updates fehlgeschlagen (Code $exitCode)."
+            $result = Invoke-WingetUpgradeAll -QueueItemId $Item.Id -MachinePackageIds $WingetPackageIds
+            $exitCode = $result.ExitCode
+            $rebootRequired = $result.RebootRequired
         }
+
+        $state = if ($exitCode -in @(0, 3010)) { 'Succeeded' } else { 'Failed' }
+        $message = if ($state -eq 'Succeeded') { 'Updates abgeschlossen.' } else { "Updates fehlgeschlagen (Code $exitCode)." }
+        if ($rebootRequired) {
+            $message += ' Neustart erforderlich.'
+            if ($state -eq 'Succeeded') { $exitCode = 3010 }
+        }
+        Complete-QueueItem -Id $Item.Id -State $state -ExitCode $exitCode -Message $message
+        return
+    }
+
+    if ($Item.Action -notin @('Install', 'Uninstall')) {
+        Complete-QueueItem -Id $Item.Id -State Failed -ExitCode 1 -Message 'Ungültige Auftragsaktion.'
         return
     }
 
@@ -4128,8 +4135,7 @@ function Invoke-QueuedItem {
     }
 
     $custom = Test-ArtCraftManagedPackage -PackageId $app.PackageId
-    $installedSet = Get-InstalledPackageIdSet
-    if (-not $custom -and $Item.Action -eq 'Install' -and $installedSet.Contains([string]$app.PackageId)) {
+    if (-not $custom -and $Item.Action -eq 'Install' -and ([string]$app.PackageId -in $WingetPackageIds)) {
         Complete-QueueItem -Id $Item.Id -State Succeeded -ExitCode 0 -Message 'Bereits installiert.'
         return
     }
@@ -4138,17 +4144,14 @@ function Invoke-QueuedItem {
         if ($Item.Action -eq 'Install') { $exitCode = Invoke-ArtCraftInstall -PackageId $app.PackageId -QueueItemId $Item.Id }
         else { $exitCode = Invoke-ArtCraftUninstall -PackageId $app.PackageId -QueueItemId $Item.Id }
     }
-    elseif (-not $WingetPath) {
-        throw 'WinGet ist für dieses Paket nicht verfügbar; ArtCraft bleibt unabhängig nutzbar.'
-    }
     elseif ($Item.Action -eq 'Install') {
-        $exitCode = Invoke-WingetInstall -WingetPath $WingetPath -PackageId ([string]$app.PackageId) -QueueItemId $Item.Id
+        $exitCode = Invoke-WingetInstall -PackageId ([string]$app.PackageId) -QueueItemId $Item.Id
+        if ($exitCode -in @(0, 3010)) { Assert-WingetMachineInstallation -PackageId $app.PackageId -ExitCode $exitCode }
     }
     else {
-        $exitCode = Invoke-WingetUninstall -WingetPath $WingetPath -PackageId ([string]$app.PackageId) -QueueItemId $Item.Id
+        $exitCode = Invoke-WingetUninstall -PackageId ([string]$app.PackageId) -QueueItemId $Item.Id
     }
 
-    $null = Update-InstalledPackagesSnapshot -WingetPath $WingetPath -QueueItemId $Item.Id
     if ($exitCode -in @(0, 3010)) {
         $message = if ($exitCode -eq 3010) { 'Abgeschlossen. Neustart erforderlich.' } else { 'Abgeschlossen.' }
         Complete-QueueItem -Id $Item.Id -State Succeeded -ExitCode $exitCode -Message $message
@@ -4184,34 +4187,53 @@ function Invoke-ProcessQueueMode {
     Initialize-ServiceStorage
     Ensure-QueueDirectories
 
-    $wingetPath = Ensure-WingetAvailable
-    if (-not $wingetPath) {
-        Write-Log 'WinGet unavailable; direct ArtCraft inventory/requests remain enabled.' 'WARN'
-    }
-
     Invoke-WithWingetLock -ScriptBlock {
         [void](Reset-RunningQueueItems)
-        # Run before the installed-state shortcut and before upgrade --all.
-        # Also resumes durable reinstall intents after an interrupted repair.
+        $wingetPackageIds = $null
+        $retry = Get-WingetRetryTime
+        if (-not $retry -or $retry -le [DateTimeOffset]::UtcNow) {
+            try {
+                Ensure-WingetAvailable
+                $installedPackages = @(Get-WingetInstalledPackages)
+                Invoke-SystemProfileRepairs -InstalledPackages $installedPackages
+                $wingetPackageIds = @(Update-WingetPackagesSnapshot)
+                if (Test-Path -LiteralPath $WingetRetryPath) { Remove-Item -LiteralPath $WingetRetryPath -ErrorAction Stop }
+            }
+            catch {
+                $wingetPackageIds = $null
+                Write-Log "WinGet inventory unavailable: $($_.Exception.Message)" 'WARN'
+                Set-WingetRetryTime
+            }
+        }
+
         $providerCode = Initialize-ArtCraftProvider
-        if ($providerCode -notin @(0, 3010)) { Write-Log "ArtCraft adoption/recovery reported code $providerCode; inspect provider state and service.log." 'ERROR' }
-        if ($wingetPath) { Invoke-SystemProfileRepairs -WingetPath $wingetPath }
+        if ($providerCode -notin @(0, 3010)) { Write-Log "ArtCraft adoption/recovery reported code $providerCode; inspect service.log." 'ERROR' }
         Invoke-ArtCraftLegacyRepairMigration
-        $null = Update-InstalledPackagesSnapshot -WingetPath $wingetPath
-        $null = Ensure-RequiredSoftwareQueued
+        $null = Update-InstalledPackagesSnapshot -WingetPackageIds $wingetPackageIds
+        $null = Ensure-RequiredSoftwareQueued -WingetPackageIds $wingetPackageIds
 
         while ($true) {
-            $item = Get-NextQueuedItem
+            $item = Get-NextQueuedItem -SkipWinget:($null -eq $wingetPackageIds)
             if (-not $item) { break }
 
             Write-Log "Processing queued item id='$($item.Id)' action='$($item.Action)' alias='$($item.Alias)' source='$($item.Source)' requestedBy='$($item.RequestedBy)'"
             try {
-                Invoke-QueuedItem -Item $item -WingetPath $wingetPath
+                Invoke-QueuedItem -Item $item -WingetPackageIds $wingetPackageIds
             }
             catch {
                 Write-Log "Queued item '$($item.Id)' failed: $($_.Exception.Message)" 'ERROR'
                 Complete-QueueItem -Id $item.Id -State Failed -ExitCode 1 -Message $_.Exception.Message
             }
+
+            if (Test-QueueItemNeedsWinget -Item $item) {
+                try { $wingetPackageIds = @(Update-WingetPackagesSnapshot) }
+                catch {
+                    $wingetPackageIds = $null
+                    Write-Log "WinGet inventory refresh failed: $($_.Exception.Message)" 'WARN'
+                    Set-WingetRetryTime
+                }
+            }
+            $null = Update-InstalledPackagesSnapshot -WingetPackageIds $wingetPackageIds
         }
 
         Publish-QueueStateSnapshot
@@ -4221,14 +4243,12 @@ function Invoke-ProcessQueueMode {
 function Invoke-UpgradeAllMode {
     Initialize-ServiceStorage
 
-    $item = New-QueueItem -Action UpgradeAll -DisplayName 'Softwareupdates (WinGet + ArtCraft)' -Source System -RequestedBy 'System' -RequestedBySid 'System'
-    $result = Add-QueueItem -Item $item -TimeoutSeconds 5
-
-    if ($result.Added) {
-        Write-Log 'Queued 2-hour winget upgrade.'
-    }
-    else {
-        Write-Log '2-hour winget upgrade is already queued or running.'
+    # Separate items prevent the WinGet retry from blocking or repeating ArtCraft.
+    $item = New-QueueItem -Action UpgradeAll -DisplayName 'WinGet-Softwareupdates' -Source System -RequestedBy 'System' -RequestedBySid 'System'
+    $null = Add-QueueItem -Item $item -TimeoutSeconds 5
+    if ((Test-ArtCraftEnabled) -or @(Get-ArtCraftOwnership).Count -gt 0) {
+        $item = New-QueueItem -Action UpgradeArtCraft -DisplayName 'ArtCraft-Softwareupdates' -Source System -RequestedBy 'System' -RequestedBySid 'System'
+        $null = Add-QueueItem -Item $item -TimeoutSeconds 5
     }
 
     [void](Start-QueueWorkerIfAvailable)
@@ -4236,10 +4256,7 @@ function Invoke-UpgradeAllMode {
 
 function Invoke-ApplyPolicyMode {
     Initialize-ServiceStorage
-
-    $wingetPath = Ensure-WingetAvailable
-    $result = Invoke-RequiredSoftwarePolicy -WingetPath $wingetPath
-    Write-Log "Required policy apply queued items=$($result.Queued)."
+    Invoke-RequiredSoftwarePolicy
 }
 
 function Invoke-ProcessRequestMode {
@@ -4580,16 +4597,8 @@ function Invoke-ProcessRequestsMode {
         finally { if ($null -ne $stream) { $stream.Dispose() } }
     }
 
-    try {
-        $requiredQueued = Ensure-RequiredSoftwareQueued -TimeoutSeconds 5
-        if ($requiredQueued -gt 0) {
-            Write-Log "Queued required software from request worker count=$requiredQueued."
-            $shouldStartQueue = $true
-        }
-    }
-    catch {
-        Write-Log "Required software queueing deferred because of an error: $($_.Exception.Message)" 'WARN'
-    }
+    $retry = Get-WingetRetryTime
+    if ($retry -and $retry -le [DateTimeOffset]::UtcNow) { $shouldStartQueue = $true }
 
     if ($shouldStartQueue) {
         [void](Start-QueueWorkerIfAvailable)
@@ -4645,7 +4654,11 @@ try {
         'Install'    { Install-Service }
         'UpgradeAll' { Invoke-UpgradeAllMode }
         'ApplyPolicy' { Invoke-ApplyPolicyMode }
-        'ProcessQueue' { Invoke-ProcessQueueMode }
+        'ProcessQueue' {
+            if ($PSVersionTable.PSEdition -eq 'Core' -or -not (Invoke-QueueWithMachinePowerShell7)) {
+                Invoke-ProcessQueueMode
+            }
+        }
         'ProcessRequest' { Invoke-ProcessRequestMode }
         'ProcessRequests' { Invoke-ProcessRequestsMode }
         default      { throw "Unsupported mode '$Mode'." }
@@ -4658,7 +4671,4 @@ catch {
     catch {
     }
     throw
-}
-finally {
-    Close-TrustedWinGetLeases
 }

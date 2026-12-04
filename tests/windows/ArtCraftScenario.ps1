@@ -17,7 +17,7 @@ $script:cases = @()
 $failed = $false
 $script:msiCalls = New-Object 'System.Collections.Generic.List[string]'
 $script:originalArtCraftMsi = ${function:Invoke-ArtCraftMsi}
-$script:fixtureWinget = Join-Path $Root 'winget-fixture.exe'
+. (Join-Path $PSScriptRoot 'Import-WinGetClientFixture.ps1') -Root $Root
 $script:faultProductCode = ''
 $script:faultInjected = $false
 $script:httpCalls = 0
@@ -30,7 +30,8 @@ function Get-RegisteredApplications {
     param([switch]$IncludeUnnamed)
     & $script:readRegisteredApplications -IncludeUnnamed:$IncludeUnnamed | Where-Object { $_.ProductCode -in $script:fixtureProductCodes }
 }
-function Ensure-WingetAvailable { $script:fixtureWinget }
+function Ensure-WingetAvailable {}
+function Get-WingetInstalledProductCodes { param($Package) $Package.ProductCodes }
 function Start-QueueWorkerIfAvailable { $true }
 # This is a test-local publisher allowlist, NOT a trust bypass. The actual MSI
 # is signed, Windows must return Valid, and hash/family/architecture are checked.
@@ -115,7 +116,11 @@ try {
         Case 'Healthy old adapter-managed machine MSI is adopted durably without uninstall/reinstall or HTTP' {
             & $grid.LegacyWingetAdapter install --id $grid.PackageId --exact --source winget --scope machine --silent
             Check ($LASTEXITCODE -eq 0) 'Real old WinGet adapter machine installation failed.'
-            Check (Update-WingetPackagesSnapshot -WingetPath $grid.LegacyWingetAdapter -DestinationPath $InstalledPackagesPath) 'Could not publish actual old-provider export before adoption.'
+            & $grid.LegacyWingetAdapter export --source winget --output $InstalledPackagesPath
+            Check ($LASTEXITCODE -eq 0) 'Could not export the actual old-provider install before adoption.'
+            $legacyInventory = Get-Content -LiteralPath $InstalledPackagesPath -Raw | ConvertFrom-Json
+            @{ InstalledPackageIds = @($legacyInventory.Sources.Packages.PackageIdentifier); WingetRefreshed = $true } |
+                ConvertTo-Json | Set-Content -LiteralPath $InstalledPackagesPath
             Check ((Get-InstalledPackageIdSet).Contains($grid.PackageId)) 'Old-provider inventory did not identify the actual machine MSI.'
             New-ItemProperty -Path $PolicyCatalogRoot -Name oldgrid -PropertyType String -Value "$($grid.PackageId)|Old GridCraft|Old WinGet-managed offer" -Force | Out-Null
             Check ((Get-AppCatalogObjectByAlias -Alias oldgrid).Provider -eq 'WinGet') 'Pre-opt-in legacy catalog offer was not WinGet-managed.'
@@ -146,7 +151,7 @@ try {
         Case 'Required gridcraft installs through shared queue with no individual Catalog GPO value' {
             Remove-ItemProperty -Path $PolicyCatalogRoot -Name oldgrid
             Check ((Invoke-WithWingetLock { Invoke-ArtCraftUninstall -PackageId $grid.PackageId }) -in @(0,3010)) 'Could not remove fixture for Required test.'
-            $null = Update-InstalledPackagesSnapshot -WingetPath ''
+            $null = Update-InstalledPackagesSnapshot -WingetPackageIds $null
             # Registry New-Item -Force replaces an existing key and erases its
             # values, including the original lifecycle fixture's Required=ci.
             if (-not (Test-Path -LiteralPath $PolicyRequiredRoot)) { New-Item -Path $PolicyRequiredRoot | Out-Null }
@@ -160,7 +165,7 @@ try {
             Check $blocked 'Required built-in gridcraft accepted uninstall.'
         }
         Case 'Provider-independent snapshot survives unavailable WinGet and ownership survives checkbox-off' {
-            $null = Update-InstalledPackagesSnapshot -WingetPath ''
+            $null = Update-InstalledPackagesSnapshot -WingetPackageIds $null
             $snapshot = Get-Content -LiteralPath $InstalledPackagesPath -Raw | ConvertFrom-Json
             foreach ($package in @($grid,$pdf)) {
                 Check ($package.PackageId -in $snapshot.InstalledPackageIds) 'Custom installed ID missing without WinGet.'
@@ -172,10 +177,13 @@ try {
             Check ((Invoke-WithWingetLock { Invoke-ArtCraftUpdates }) -in @(0,3010)) 'Disabled provider update pass failed.'
             Check ($before -eq $script:msiCalls.Count -and $httpBefore -eq $script:httpCalls) 'Checkbox-off still performed MSI/network update.'
             foreach ($package in @($grid,$pdf)) { Check (Test-ArtCraftManagedPackage $package.PackageId) 'Checkbox-off lost durable ownership.' }
-            $null = Update-InstalledPackagesSnapshot -WingetPath ''
+            $null = Update-InstalledPackagesSnapshot -WingetPackageIds $null
             $disabledSnapshot = Get-Content -LiteralPath $InstalledPackagesPath -Raw | ConvertFrom-Json
             foreach ($package in @($grid,$pdf)) { Check ($package.PackageId -in $disabledSnapshot.InstalledPackageIds) 'Checkbox-off/WinGet absence lost installed custom snapshot.' }
-            $null = Invoke-WithWingetLock { Invoke-WingetUpgradeAll -WingetPath $script:fixtureWinget }
+            $null = Invoke-WithWingetLock {
+                $machinePackageIds = @(Update-WingetPackagesSnapshot)
+                Invoke-WingetUpgradeAll -MachinePackageIds $machinePackageIds
+            }
             $wingetCalls = @(Get-Content -LiteralPath (Join-Path $Root 'winget-invocations.jsonl') | ForEach-Object { ,(ConvertFrom-Json $_) })
             Check (@($wingetCalls | Where-Object { $_ -contains '--all' -or ($_ -join ' ') -match 'ArtCraft\.' }).Count -eq 0) 'WinGet attempted to update custom-owned MSI or used upgrade --all.'
             $oldProviderCalls = @(Get-Content -LiteralPath (Join-Path (Split-Path $grid.LegacyWingetAdapter -Parent) 'winget-invocations.jsonl'))
